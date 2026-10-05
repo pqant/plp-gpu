@@ -88,13 +88,14 @@ __global__ void feas_kernel(const DPoint* __restrict__ cand, int n_cand,
 }
 
 struct CudaBackend : plp::FeasibilityBackend {
-    int* d_cand = nullptr;
+    unsigned char* d_stage = nullptr;   // [cand | 24B-pad | fast], one H2D
     int* d_ors = nullptr;
-    int* d_fast = nullptr;
     uint8_t* d_bits = nullptr;
-    size_t cap_cand = 0, cap_ors = 0, cap_fast = 0, cap_bits = 0;
+    size_t cap_stage = 0, cap_ors = 0, cap_bits = 0;
     // Host mirror of the last ors table uploaded to d_ors (content cache).
     std::vector<DPoint> ors_cache_host;
+    // Host staging mirror: [cand | 24B-pad | fast] for a single H2D per call.
+    std::vector<unsigned char> staging_host;
 
     // Report + abort ONLY on a non-success CUDA return code.
     static void check(const char* what, cudaError_t e) {
@@ -123,8 +124,6 @@ struct CudaBackend : plp::FeasibilityBackend {
         size_t n = n_cand * n_ors;
         std::vector<uint8_t> bits(n, 0);
         if (n == 0) return bits;
-        ensure(&d_cand, &cap_cand, n_cand, "cand malloc");
-        ensure(&d_fast, &cap_fast, n_fast ? n_fast : 1, "fast malloc");
         ensure(&d_bits, &cap_bits, n, "bits malloc");
         // ors (per-item-type orientations) is constant across all calls that
         // carry the same table: keep a host mirror and re-upload only when
@@ -141,19 +140,30 @@ struct CudaBackend : plp::FeasibilityBackend {
             const DPoint* src = reinterpret_cast<const DPoint*>(ors.data());
             ors_cache_host.assign(src, src + n_ors);
         }
-        check("h2d cand", cudaMemcpy(d_cand, cand.data(), n_cand * sizeof(DPoint),
-                                    cudaMemcpyHostToDevice));
+        // cand + fast packed into ONE staging buffer -> one H2D per call.
+        // fast starts on a 24B boundary (DBox alignment); pad bytes are never
+        // read by the kernel. Values/offsets are identical to the former
+        // separate d_cand/d_fast copies, so the kernel sees the same data.
+        const size_t cand_bytes = n_cand * sizeof(DPoint);
+        const size_t pad = (24 - cand_bytes % 24) % 24;
+        const size_t stage_bytes = cand_bytes + pad + n_fast * sizeof(DBox);
+        ensure(&d_stage, &cap_stage, stage_bytes, "stage malloc");
+        staging_host.resize(stage_bytes);
+        std::memcpy(staging_host.data(), cand.data(), cand_bytes);
         if (n_fast)
-            check("h2d fast", cudaMemcpy(d_fast, fast.data(), n_fast * sizeof(DBox),
-                                        cudaMemcpyHostToDevice));
+            std::memcpy(staging_host.data() + cand_bytes + pad, fast.data(),
+                        n_fast * sizeof(DBox));
+        check("h2d stage", cudaMemcpy(d_stage, staging_host.data(), stage_bytes,
+                                      cudaMemcpyHostToDevice));
+        const DPoint* cand_dev = reinterpret_cast<const DPoint*>(d_stage);
+        const DBox* fast_dev =
+            reinterpret_cast<const DBox*>(d_stage + cand_bytes + pad);
         const int block = 256;
         const int grid = (int)std::min<size_t>((n + block - 1) / block, 2048);
-        feas_kernel<<<grid, block>>>(reinterpret_cast<const DPoint*>(d_cand),
-                                     (int)n_cand,
+        feas_kernel<<<grid, block>>>(cand_dev, (int)n_cand,
                                      reinterpret_cast<const DPoint*>(d_ors),
                                      (int)n_ors,
-                                     reinterpret_cast<const DBox*>(d_fast),
-                                     (int)n_fast, L, W, H, d_bits);
+                                     fast_dev, (int)n_fast, L, W, H, d_bits);
         check("kernel", cudaGetLastError());
         check("sync", cudaDeviceSynchronize());
         check("d2h bits", cudaMemcpy(bits.data(), d_bits, n, cudaMemcpyDeviceToHost));
@@ -161,9 +171,8 @@ struct CudaBackend : plp::FeasibilityBackend {
     }
 
     ~CudaBackend() override {
-        cudaFree(d_cand);
+        cudaFree(d_stage);
         cudaFree(d_ors);
-        cudaFree(d_fast);
         cudaFree(d_bits);
     }
 };
