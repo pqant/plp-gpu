@@ -93,6 +93,8 @@ struct CudaBackend : plp::FeasibilityBackend {
     int* d_fast = nullptr;
     uint8_t* d_bits = nullptr;
     size_t cap_cand = 0, cap_ors = 0, cap_fast = 0, cap_bits = 0;
+    // Host mirror of the last ors table uploaded to d_ors (content cache).
+    std::vector<DPoint> ors_cache_host;
 
     // Report + abort ONLY on a non-success CUDA return code.
     static void check(const char* what, cudaError_t e) {
@@ -122,13 +124,25 @@ struct CudaBackend : plp::FeasibilityBackend {
         std::vector<uint8_t> bits(n, 0);
         if (n == 0) return bits;
         ensure(&d_cand, &cap_cand, n_cand, "cand malloc");
-        ensure(&d_ors, &cap_ors, n_ors, "ors malloc");
         ensure(&d_fast, &cap_fast, n_fast ? n_fast : 1, "fast malloc");
         ensure(&d_bits, &cap_bits, n, "bits malloc");
+        // ors (per-item-type orientations) is constant across all calls that
+        // carry the same table: keep a host mirror and re-upload only when
+        // the content actually changes. ensure() may reallocate d_ors, but
+        // only in the upload branch, which refreshes the content right after
+        // -- the skip path never sees a stale buffer.
+        bool ors_hit = ors_cache_host.size() == n_ors &&
+                       std::memcmp(ors.data(), ors_cache_host.data(),
+                                   n_ors * sizeof(DPoint)) == 0;
+        if (!ors_hit) {
+            ensure(&d_ors, &cap_ors, n_ors, "ors malloc");
+            check("h2d ors", cudaMemcpy(d_ors, ors.data(), n_ors * sizeof(DPoint),
+                                       cudaMemcpyHostToDevice));
+            const DPoint* src = reinterpret_cast<const DPoint*>(ors.data());
+            ors_cache_host.assign(src, src + n_ors);
+        }
         check("h2d cand", cudaMemcpy(d_cand, cand.data(), n_cand * sizeof(DPoint),
                                     cudaMemcpyHostToDevice));
-        check("h2d ors", cudaMemcpy(d_ors, ors.data(), n_ors * sizeof(DPoint),
-                                   cudaMemcpyHostToDevice));
         if (n_fast)
             check("h2d fast", cudaMemcpy(d_fast, fast.data(), n_fast * sizeof(DBox),
                                         cudaMemcpyHostToDevice));
