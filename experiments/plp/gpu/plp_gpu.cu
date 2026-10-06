@@ -532,6 +532,11 @@ struct CudaBackend : plp::FeasibilityBackend {
 constexpr int DEV_BLOCK = 1024;
 constexpr int DEV_CAP_CAND = 4096;           // cand cap; overflow -> err flag
 constexpr uint64_t DEV_MASK21 = 0x1FFFFFULL; // 21 bits per coordinate
+// Turn 7a: dynamic shared layout (bytes): s_bits 24576 + s_cand 32768 +
+// s_cmerge 32832 = 90176 B. sm_121 (Spark GB10, measured 2026-10-06): optin
+// 101376 B per block -> fits with 11.2 KB margin; set via
+// cudaFuncSetAttribute in CudaDeviceBackend::init.
+constexpr int DEV_SHARED_BYTES = 90176;
 
 // PlacedBox layout mirror (7 ints) for the device side.
 struct DPlaced { int x, y, z, w, d, h, item_type; };
@@ -654,9 +659,27 @@ __global__ void dev_rngdump_kernel(const DevRow* __restrict__ drows,
 
 // ---------------------------------------------------------------------------
 // The device-driven decode: grid = K blocks (1 per row), 1024 threads.
-// Every __syncthreads sits on a block-uniform branch (n_ors is param-derived,
-// s_err is shared and read only after the previous sync), so no thread can
-// skip a sync -> no deadlock.
+// Turn 7a: the serial phase is block-parallel and the cand lists live in
+// DYNAMIC shared (DEV_SHARED_BYTES; sm_121 optin 101376 B -- measured):
+//   * s_cand/s_cmerge: shared working copies of row->cand (loaded at kernel
+//     start, written back at the end -- cross-pass persistence keeps living
+//     in the global row state, exactly as before);
+//   * filter (cnt + feas[0]): per-candidate thread count + warp reductions
+//     (feas[0] = min ci then min oi -- the candidate-major frozen order);
+//   * swallow: parallel mark + work-efficient block scan (4 x 1024 chunks:
+//     warp shfl inclusive scan -> warp 0 exclusive scan of 32 warp totals)
+//     + compact -> s_cmerge;
+//   * 2-list merge + dedup: the 8 corners are lower_bound-searched in
+//     parallel (lanes 0-7) into the compacted survivor list; kept_j =
+//     !eq_j; every element's final position = its rank in the sorted-unique
+//     union (#{values smaller than it}) -> parallel writes (survivors are
+//     read from s_cmerge, so the s_cand rewrite has no in-place race).
+//     Result == sort_dedup_pt (unique+sorted is canonical).
+// The pick second pass (idx > 0) and ALL RNG draws stay on thread 0 (same
+// condition, order and double expression as the frozen host logic). Every
+// __syncthreads sits on a block-uniform branch (s_cnt/s_upd/s_err are
+// shared and read only after the previous sync), so no thread can skip a
+// sync -> no deadlock.
 // ---------------------------------------------------------------------------
 __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                                      DBox* __restrict__ dfast,
@@ -667,13 +690,28 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                                      const DPoint* __restrict__ ors_tab,
                                      int n_steps, int L, int W, int H,
                                      double eps, int first_fit) {
-    __shared__ uint8_t s_bits[DEV_CAP_CAND * 6];
+    extern __shared__ unsigned char dyn[];
+    uint8_t*  s_bits   = dyn;                          // [0)       24576
+    uint64_t* s_cand   = reinterpret_cast<uint64_t*>(dyn + 24576);
+    uint64_t* s_cmerge = reinterpret_cast<uint64_t*>(dyn + 57344);
+
     __shared__ uint32_t s_mt[624];
     __shared__ int s_mti;
     __shared__ int s_nfast;
     __shared__ int s_err;
+    __shared__ int s_ncand;
+    __shared__ int s_wcnt[32], s_wmin[32];   // filter partials
+    __shared__ int s_wsum[32], s_wbase[32], s_chunktot[4];  // scan scratch
+    __shared__ int s_cnt, s_fmin;
+    __shared__ int s_px, s_py, s_pz, s_ox, s_oy, s_oz;     // pick publish
+    __shared__ int s_upd;
+    __shared__ uint64_t s_corner[8];
+    __shared__ int s_kept[8], s_cout[8];
+    __shared__ int s_nsurv;
 
     const int tid = threadIdx.x;
+    const int w = tid >> 5;
+    const int lane = tid & 31;
     DevRow* row = drows + blockIdx.x;
     DBox* fast = dfast + (size_t)blockIdx.x * n_items;
     char* slot = dslots + (size_t)blockIdx.x
@@ -694,6 +732,12 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
         *slot_err = 0;
     }
     __syncthreads();
+    // cand -> shared working copy (global row state stays the persistent
+    // store; written back at kernel end).
+    for (int i = 0; i < row->n_cand; i += DEV_BLOCK)
+        s_cand[i] = row->cand[i];
+    if (tid == 0) s_ncand = row->n_cand;
+    __syncthreads();
 
     int n_placed = 0;   // thread-0 counter, published to the slot at the end
     int n_fast = 0;     // thread-0 counter, published via s_nfast per step
@@ -706,14 +750,14 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
             continue;
         }
         const DPoint* ors = ors_tab + ors_off[ti];
-        const int n_cand = row->n_cand;
+        const int n_cand = s_ncand;
         const int n_pairs = n_cand * n_ors;
         // pair loop: one thread per (candidate, orientation), candidate-major
         // -- the same order as decode_pass's `feas` list.
         for (int t = tid; t < n_pairs; t += DEV_BLOCK) {
             const int ci = t / n_ors;
             const int oi = t - ci * n_ors;
-            const uint64_t key = row->cand[ci];
+            const uint64_t key = s_cand[ci];
             s_bits[t] = (uint8_t)(check_feasible_one_dev(
                 (int)(key & DEV_MASK21),
                 (int)((key >> 21) & DEV_MASK21),
@@ -721,113 +765,219 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                 ors[oi], fast, s_nfast, L, W, H) ? 1 : 0);
         }
         __syncthreads();
-        if (tid == 0) {
-            // serial filter, candidate-major (== frozen feas order): count +
-            // first feasible; the pick needs exactly ONE entry (feas[0] or
-            // feas[idx]), so no full feas list is materialized.
-            int cnt = 0, fx = 0, fy = 0, fz = 0, foi = 0;
-            for (int ci = 0; ci < n_cand; ci++) {
-                const uint64_t key = row->cand[ci];
-                const int x = (int)(key & DEV_MASK21);
-                const int y = (int)((key >> 21) & DEV_MASK21);
-                const int z = (int)(key >> 42);
-                for (int oi = 0; oi < n_ors; oi++)
-                    if (s_bits[ci * n_ors + oi]) {
-                        if (cnt == 0) { fx = x; fy = y; fz = z; foi = oi; }
-                        cnt++;
+        // parallel filter, candidate-major (== frozen feas order): cnt =
+        // |feas|, feas[0] = min ci then min oi; the pick needs exactly ONE
+        // entry (feas[0] or feas[idx]), so no full feas list is materialized.
+        {
+            // Per-chunk fresh partials (stale cross-chunk values would
+            // double-count after the butterfly); thread 0 combines each
+            // chunk's 32 warp partials BEFORE the next chunk overwrites them.
+            int tot_cnt = 0, tot_min = 0x7fffffff;   // thread-0 running sum
+            for (int c = 0; c < 4; c++) {
+                const int i = c * DEV_BLOCK + tid;
+                int ci_cnt = 0, ci_foi = -1;
+                if (i < n_cand)
+                    for (int oi = 0; oi < n_ors; oi++)
+                        if (s_bits[i * n_ors + oi]) {
+                            if (ci_foi < 0) ci_foi = oi;
+                            ci_cnt++;
+                        }
+                int tcnt = ci_cnt;
+                int tmin = (ci_cnt > 0) ? ((i << 3) | ci_foi) : 0x7fffffff;
+                for (int o = 16; o; o >>= 1) {   // classic butterfly: lane 0
+                    tcnt += __shfl_down_sync(0xffffffffu, tcnt, o);   // = total
+                    const int u = __shfl_down_sync(0xffffffffu, tmin, o);
+                    if (u < tmin) tmin = u;
+                }
+                if (lane == 0) {
+                    s_wcnt[w] = tcnt;
+                    s_wmin[w] = tmin;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    for (int x = 0; x < 32; x++) {
+                        tot_cnt += s_wcnt[x];
+                        if (s_wmin[x] < tot_min) tot_min = s_wmin[x];
                     }
+                }
+                // barrier: thread 0 must finish reading this chunk's
+                // s_wcnt/s_wmin BEFORE any warp overwrites them for chunk c+1
+                // (write@793 next iteration); without it the read races the
+                // next chunk's write -> nondeterministic s_cnt/s_fmin.
+                __syncthreads();
             }
-            if (cnt > 0) {
-                int px = fx, py = fy, pz = fz, poi = foi;
-                if (!(first_fit || eps == 0.0)) {      // frozen pick logic
-                    if (mt_random(s_mt, &s_mti) >= 1.0 - eps) {
-                        const int idx = mt_randrange(s_mt, &s_mti, cnt);
-                        if (idx > 0) {                 // find feas[idx] (0-based,
-                            int seen = 0;              // host semantics)
-                            for (int ci = 0; ci < n_cand && seen <= idx; ci++) {
-                                const uint64_t key = row->cand[ci];
-                                const int x = (int)(key & DEV_MASK21);
-                                const int y = (int)((key >> 21) & DEV_MASK21);
-                                const int z = (int)(key >> 42);
-                                for (int oi = 0; oi < n_ors; oi++)
-                                    if (s_bits[ci * n_ors + oi]) {
-                                        if (seen == idx) {
-                                            px = x; py = y; pz = z; poi = oi;
-                                        }
-                                        seen++;
+            if (tid == 0) {
+                s_cnt = tot_cnt;
+                s_fmin = tot_min;
+            }
+            __syncthreads();
+        }
+        if (s_cnt == 0) continue;        // frozen: feas.empty() -> skip copy
+        if (tid == 0) {
+            // pick (frozen logic): feas[0], or feas[idx] with
+            // idx = randrange(cnt) -- RNG draws thread-0 only, same order and
+            // conditions as the host decode_pass.
+            const uint64_t fkey = s_cand[s_fmin >> 3];
+            int px = (int)(fkey & DEV_MASK21);
+            int py = (int)((fkey >> 21) & DEV_MASK21);
+            int pz = (int)(fkey >> 42);
+            int poi = s_fmin & 7;
+            if (!(first_fit || eps == 0.0)) {
+                if (mt_random(s_mt, &s_mti) >= 1.0 - eps) {
+                    const int idx = mt_randrange(s_mt, &s_mti, s_cnt);
+                    if (idx > 0) {                 // find feas[idx] (0-based,
+                        int seen = 0;              // host semantics)
+                        for (int ci = 0; ci < n_cand && seen <= idx; ci++) {
+                            const uint64_t key = s_cand[ci];
+                            const int x = (int)(key & DEV_MASK21);
+                            const int y = (int)((key >> 21) & DEV_MASK21);
+                            const int z = (int)(key >> 42);
+                            for (int oi = 0; oi < n_ors; oi++)
+                                if (s_bits[ci * n_ors + oi]) {
+                                    if (seen == idx) {
+                                        px = x; py = y; pz = z; poi = oi;
                                     }
-                            }
+                                    seen++;
+                                }
                         }
                     }
                 }
-                const DPoint& o = ors[poi];
-                slot_placed[n_placed] = DPlaced{px, py, pz, o.x, o.y, o.z, ti};
-                n_placed++;
-                fast[n_fast] = DBox{px, py, pz, px + o.x, py + o.y, pz + o.z};
-                n_fast++;
-                s_nfast = n_fast;
-                // extreme-point update (frozen block mirror):
-                // 1) swallow strictly-inside points (survivors stay sorted)
-                if (n_cand + 8 > DEV_CAP_CAND) {
-                    *slot_err = 2;   // cand capacity overflow -> host abort
-                    s_err = 2;
-                } else {
-                    int n_surv = 0;
-                    for (int ci = 0; ci < n_cand; ci++) {
-                        const uint64_t key = row->cand[ci];
-                        const int x = (int)(key & DEV_MASK21);
-                        const int y = (int)((key >> 21) & DEV_MASK21);
-                        const int z = (int)(key >> 42);
-                        if (!(px < x && x < px + o.x
-                              && py < y && y < py + o.y
-                              && pz < z && z < pz + o.z))
-                            row->cand_merge[n_surv++] = key;
+            }
+            const DPoint& o = ors[poi];
+            slot_placed[n_placed] = DPlaced{px, py, pz, o.x, o.y, o.z, ti};
+            n_placed++;
+            fast[n_fast] = DBox{px, py, pz, px + o.x, py + o.y, pz + o.z};
+            n_fast++;
+            s_nfast = n_fast;
+            // publish the pick for the block-parallel update phase
+            s_px = px; s_py = py; s_pz = pz;
+            s_ox = o.x; s_oy = o.y; s_oz = o.z;
+            // extreme-point update (frozen block mirror), block-parallel:
+            // survivors = cand \ strictly-inside (frozen predicate) + the 8
+            // corners (packed + insertion-sorted on thread 0)
+            s_upd = (s_ncand + 8 <= DEV_CAP_CAND) ? 1 : 0;
+            if (s_upd) {
+                int nc = 0;
+                for (int a = 0; a < 2; a++)
+                    for (int b = 0; b < 2; b++)
+                        for (int c = 0; c < 2; c++)
+                            s_corner[nc++] = pack_pt(px + a * o.x,
+                                                     py + b * o.y,
+                                                     pz + c * o.z);
+                for (int i = 1; i < 8; i++) {
+                    const uint64_t v = s_corner[i];
+                    int j = i - 1;
+                    while (j >= 0 && s_corner[j] > v) {
+                        s_corner[j + 1] = s_corner[j];
+                        j--;
                     }
-                    // 2) the 8 corners, packed + insertion-sorted
-                    uint64_t corner[8];
-                    int nc = 0;
-                    for (int a = 0; a < 2; a++)
-                        for (int b = 0; b < 2; b++)
-                            for (int c = 0; c < 2; c++)
-                                corner[nc++] = pack_pt(px + a * o.x,
-                                                       py + b * o.y,
-                                                       pz + c * o.z);
-                    for (int i = 1; i < 8; i++) {
-                        const uint64_t v = corner[i];
-                        int j = i - 1;
-                        while (j >= 0 && corner[j] > v) {
-                            corner[j + 1] = corner[j];
-                            j--;
-                        }
-                        corner[j + 1] = v;
-                    }
-                    // 3) 2-list merge + adjacent dedup -> sorted unique,
-                    //    == sort_dedup_pt (unique+sorted result is
-                    //    algorithm-independent; equal keys only at the list
-                    //    boundary, hence adjacent, hence dedup-safe)
-                    int i = 0, j = 0, m = 0;
-                    while (i < n_surv && j < 8)
-                        row->cand[m++] = (row->cand_merge[i] <= corner[j])
-                                             ? row->cand_merge[i++]
-                                             : corner[j++];
-                    while (i < n_surv) row->cand[m++] = row->cand_merge[i++];
-                    while (j < 8) row->cand[m++] = corner[j++];
-                    int u = 0;
-                    for (int v = 0; v < m; v++)
-                        if (u == 0 || row->cand[v] != row->cand[u - 1])
-                            row->cand[u++] = row->cand[v];
-                    row->n_cand = u;
+                    s_corner[j + 1] = v;
                 }
+            } else {
+                *slot_err = 2;   // cand capacity overflow -> host abort
+                s_err = 2;
             }
         }
-        __syncthreads();   // publish row->n_cand/cand, s_nfast to next step
+        __syncthreads();           // publish s_px/s_ox/s_corner/s_upd/s_nfast
+        if (s_upd) {
+            // 1) mark + scan + compact (4 chunks of 1024, work-efficient):
+            //    compacted survivors keep the original sorted order
+            for (int c = 0; c < 4; c++) {
+                const int i = c * DEV_BLOCK + tid;
+                uint64_t key = 0;
+                int surv = 0;
+                if (i < n_cand) {
+                    key = s_cand[i];
+                    const int x = (int)(key & DEV_MASK21);
+                    const int y = (int)((key >> 21) & DEV_MASK21);
+                    const int z = (int)(key >> 42);
+                    surv = !(s_px < x && x < s_px + s_ox
+                             && s_py < y && y < s_py + s_oy
+                             && s_pz < z && z < s_pz + s_oz);
+                }
+                int v = surv;
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int u = __shfl_up_sync(0xffffffffu, v, o);
+                    if (lane >= o) v += u;
+                }
+                if (lane == 31) s_wsum[w] = v;     // lane 31 = warp total
+                __syncthreads();
+                if (w == 0) {
+                    int x = s_wsum[lane];
+                    int inc = x;
+                    for (int o = 1; o < 32; o <<= 1) {
+                        const int u = __shfl_up_sync(0xffffffffu, inc, o);
+                        if (lane >= o) inc += u;
+                    }
+                    s_wbase[lane] = inc - x;   // warp-exclusive base
+                    if (lane == 31) s_chunktot[c] = inc;
+                }
+                __syncthreads();
+                int base = 0;
+                for (int c2 = 0; c2 < c; c2++) base += s_chunktot[c2];
+                if (surv) s_cmerge[base + s_wbase[w] + v - 1] = key;
+                __syncthreads();
+            }
+            if (tid == 0)
+                s_nsurv = s_chunktot[0] + s_chunktot[1] + s_chunktot[2]
+                          + s_chunktot[3];
+            __syncthreads();
+            // 2) 8 corners (lanes 0-7): parallel lower_bound into the
+            //    compacted survivors + kept flag (eq -> dedup) + rank positions
+            if (w == 0 && lane < 8) {
+                int lo = 0, hi = s_nsurv;
+                while (lo < hi) {
+                    const int mid = (lo + hi) >> 1;
+                    if (s_cmerge[mid] < s_corner[lane]) lo = mid + 1;
+                    else hi = mid;
+                }
+                const int pos = lo;
+                const int eq = (pos < s_nsurv)
+                               && (s_cmerge[pos] == s_corner[lane]);
+                int kb = eq ? 0 : 1;
+                // inclusive prefix of the 8 kept flags; shfl_up scan needs
+                // power-of-two offsets (1,2,4) -- a sequential d++ over-counts
+                // kb and pushes s_cout onto a survivor's slot (write race).
+                for (int d = 1; d < 8; d <<= 1) {
+                    const int u = __shfl_up_sync(0xffu, kb, d);
+                    if (lane >= d) kb += u;
+                }
+                s_kept[lane] = eq ? 0 : 1;
+                s_cout[lane] = pos + (kb - (eq ? 0 : 1));
+            }
+            __syncthreads();
+            // 3) parallel writes: final position of every element = its rank
+            //    in the sorted-unique union (== #{values smaller than it});
+            //    survivors are read from s_cmerge -> no in-place race.
+            //    Result == sort_dedup_pt (unique+sorted is canonical).
+            for (int j2 = tid; j2 < s_nsurv; j2 += DEV_BLOCK) {
+                const uint64_t key = s_cmerge[j2];
+                int out = j2;
+                #pragma unroll
+                for (int j = 0; j < 8; j++)
+                    if (s_kept[j] && s_corner[j] < key) out++;
+                s_cand[out] = key;
+            }
+            if (w == 0 && lane < 8 && s_kept[lane])
+                s_cand[s_cout[lane]] = s_corner[lane];
+            if (tid == 0) {
+                int nnew = s_nsurv;
+                #pragma unroll
+                for (int j = 0; j < 8; j++) nnew += s_kept[j];
+                s_ncand = nnew;
+            }
+        }
+        __syncthreads();   // publish s_ncand/s_cand, s_nfast to next step
     }
 
     __syncthreads();
-    // RNG state persists across passes: write back (only thread 0 drew).
+    // Persistent row state: cand back to global + RNG (only thread 0 drew).
+    for (int i = 0; i < s_ncand; i += DEV_BLOCK)
+        row->cand[i] = s_cand[i];
     if (tid < 624) row->mt[tid] = s_mt[tid];
     if (tid == 0) {
         row->mti = s_mti;
+        row->n_cand = s_ncand;
         *slot_nplaced = n_placed;
     }
 }
@@ -870,6 +1020,13 @@ struct CudaDeviceBackend {
                          "(L=%d W=%d H=%d)\n", L, W, H);
             std::exit(2);
         }
+        // Turn 7a: dynamic shared (s_bits + s_cand + s_cmerge) needs opt-in
+        // on sm_121 (default 48 KB static limit); 90176 B vs optin 101376 B
+        // (measured on Spark GB10) -> fits; a hard error here if it ever does
+        // not (e.g. different arch) instead of a silent launch failure.
+        check("dev shared optin", cudaFuncSetAttribute(decode_device_kernel,
+               cudaFuncAttributeMaxDynamicSharedMemorySize,
+               (int)DEV_SHARED_BYTES));
         const auto seq = plp::item_sequence(inst, order);
         n_items = (int)seq.size();
         std::vector<std::vector<plp::Pt>> orients;
@@ -931,7 +1088,7 @@ struct CudaDeviceBackend {
 
     // One pass: 1 launch + 1 sync (0 H2D -- all row state is device-resident).
     void run_pass() {
-        decode_device_kernel<<<K, DEV_BLOCK>>>(
+        decode_device_kernel<<<K, DEV_BLOCK, DEV_SHARED_BYTES>>>(
             d_rows, d_fast, d_slots, n_items, d_step_ti, d_ors_off, d_ors_n,
             d_ors, n_items, L, W, H, eps, first_fit);
         check("dev kernel", cudaGetLastError());
