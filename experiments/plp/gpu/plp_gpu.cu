@@ -501,6 +501,620 @@ struct CudaBackend : plp::FeasibilityBackend {
     }
 };
 
+// ===========================================================================
+// Wave 2b -- device-driven decode (latency axis, spec  section 6 Wave 2b; Turn 6).
+//
+// The 136-step host decode loop moves into ONE kernel: K rows run as K
+// blocks (1 block x 1024 threads per row), each block walking the item
+// sequence serially with its own PERSISTENT device state:
+//   * MT19937 (mt_[624] + mti) -- line-by-line device mirror of plp::PyRng
+//     (uint32-exact twist/temper, same random() double expression, same
+//     data-dependent randrange rejection loop); lives in global memory and
+//     survives across passes -> RNG continuation with no host round trips;
+//   * the candidate list as packed (z,y,x) uint64 keys -- the sorted+unique
+//     invariant is preserved by 2-list merge + adjacent dedup (the final
+//     list is unique+sorted, so the result equals sort_dedup_pt regardless
+//     of merge implementation);
+//   * fast boxes + placed boxes (device-resident, reset each pass like the
+//     fresh locals of decode_pass).
+// The host per pass does: ONE kernel launch + ONE sync + ONE D2H (K rows'
+// placed); H2D per pass = 0 (instance tables uploaded once in init). FSR/
+// stability (plp::stability_score) and D4' best-selection stay on the host
+// in frozen functions; run_device mirrors run_batch line by line (row k =
+// seed k, lockstep passes, same time budget).
+//
+// Staged bit-exactness (spec  section 6 risk order): (1) --eps 0 (no RNG, pick =
+// feas[0]); (2) V0 (eps 0.3) -- exercises the device MT19937 end to end.
+// --rngdump N cross-checks the device MT19937 word for word against the
+// frozen host plp::PyRng before full decode parity.
+// ===========================================================================
+
+constexpr int DEV_BLOCK = 1024;
+constexpr int DEV_CAP_CAND = 4096;           // cand cap; overflow -> err flag
+constexpr uint64_t DEV_MASK21 = 0x1FFFFFULL; // 21 bits per coordinate
+
+// PlacedBox layout mirror (7 ints) for the device side.
+struct DPlaced { int x, y, z, w, d, h, item_type; };
+static_assert(sizeof(DPlaced) == 7 * sizeof(int), "layout must match PlacedBox");
+
+// Packed (z,y,x) key: 21 bits/field, numeric order == (z,y,x) lexicographic
+// (the sort_dedup_pt order). Host verifies L,W,H < 2^21 before use.
+static __host__ __device__ inline uint64_t pack_pt(int x, int y, int z) {
+    return ((uint64_t)(unsigned)z << 42) | ((uint64_t)(unsigned)y << 21)
+           | (uint64_t)(unsigned)x;
+}
+
+// Per-row persistent device state (pure data; row k = d_rows + k).
+struct DevRow {
+    uint32_t mt[624];
+    int mti;
+    int n_cand;
+    uint64_t cand[DEV_CAP_CAND];             // packed (z,y,x), sorted+unique
+    uint64_t cand_merge[DEV_CAP_CAND + 8];   // scratch: survivors / merge
+};
+
+// Result slot, D2H'd with the whole K-row slab once per pass:
+// {n_placed, err, placed[0..n_items)} -- the flexible tail is allocated
+// beyond the static head (byte stride = 2*sizeof(int) + n_items*28).
+struct DevSlot {
+    int n_placed;
+    int err;
+    DPlaced placed[1];
+};
+
+// ---------------------------------------------------------------------------
+// Device MT19937 -- line-by-line mirror of plp::PyRng (plp_common.hpp:162).
+// Integer-exact; the only double op is random(), copied 1:1 (the build has
+// --fmad=false, so no contraction).
+// ---------------------------------------------------------------------------
+__device__ inline uint32_t mt_genrand32(uint32_t* mt, int* mti) {
+    if (*mti >= 624) {
+        for (int i = 0; i < 624; i++) {
+            uint32_t y = (mt[i] & 0x80000000u) | (mt[(i + 1) % 624] & 0x7fffffffu);
+            mt[i] = mt[(i + 397) % 624] ^ (y >> 1);
+            if (y & 1u) mt[i] ^= 0x9908b0dfu;
+        }
+        *mti = 0;
+    }
+    uint32_t y = mt[(*mti)++];
+    y ^= y >> 11;
+    y ^= (y << 7) & 0x9d2c5680u;
+    y ^= (y << 15) & 0xefc60000u;
+    y ^= y >> 18;
+    return y;
+}
+
+__device__ inline double mt_random(uint32_t* mt, int* mti) {
+    uint32_t a = mt_genrand32(mt, mti) >> 5;
+    uint32_t b = mt_genrand32(mt, mti) >> 6;
+    return (a * 67108864.0 + (double)b) * (1.0 / 9007199254740992.0);
+}
+
+// randrange(n), n > 0: k = bit_length(n), r = getrandbits(k), reject while
+// r >= n -- the rejection draws are data-dependent and must be mirrored
+// exactly (same word count as the host PyRng for the same trajectory).
+__device__ inline int mt_randrange(uint32_t* mt, int* mti, int n) {
+    int k = 32 - __clz((unsigned)n);
+    int r = (int)(mt_genrand32(mt, mti) >> (32 - k));
+    while (r >= n) r = (int)(mt_genrand32(mt, mti) >> (32 - k));
+    return r;
+}
+
+// PyRng ctor mirror: init_genrand(19650218) + init_by_array(key from seed).
+__device__ inline void mt_init(uint32_t* mt, int* mti, uint64_t seed) {
+    uint64_t n = seed;
+    int bits = 0;
+    for (uint64_t t = n; t; t >>= 1) bits++;
+    int keyused = (bits == 0) ? 1 : ((bits - 1) / 32 + 1);  // <= 2 (uint64)
+    uint32_t key[2];
+    for (int j = 0; j < keyused; j++) key[j] = (uint32_t)(n >> (32 * j));
+    mt[0] = 19650218u;
+    for (int i = 1; i < 624; i++)
+        mt[i] = 1812433253u * (mt[i - 1] ^ (mt[i - 1] >> 30)) + (uint32_t)i;
+    int i = 1, j = 0;
+    int k = (624 > keyused) ? 624 : keyused;
+    for (; k; k--) {
+        mt[i] = (mt[i] ^ ((mt[i - 1] ^ (mt[i - 1] >> 30)) * 1664525u))
+                + key[j] + (uint32_t)j;
+        i++; j++;
+        if (i >= 624) { mt[0] = mt[623]; i = 1; }
+        if (j >= keyused) j = 0;
+    }
+    for (k = 623; k; k--) {
+        mt[i] = (mt[i] ^ ((mt[i - 1] ^ (mt[i - 1] >> 30)) * 1566083941u))
+                - (uint32_t)i;
+        i++;
+        if (i >= 624) { mt[0] = mt[623]; i = 1; }
+    }
+    mt[0] = 0x80000000u;
+    *mti = 624;
+}
+
+// One-time per-run seeding: row k = PyRng(seed + k) (Opsiyon A semantics).
+__global__ void dev_rng_init_kernel(DevRow* __restrict__ drows, uint64_t seed) {
+    if (threadIdx.x != 0) return;
+    DevRow* row = drows + blockIdx.x;
+    mt_init(row->mt, &row->mti, seed + (uint64_t)blockIdx.x);
+}
+
+// --rngdump probe: 16 random() + 16 getrandbits(13) per row (state NOT
+// written back; standalone corner check against the frozen host PyRng).
+__global__ void dev_rngdump_kernel(const DevRow* __restrict__ drows,
+                                   double* __restrict__ d_rand,
+                                   uint32_t* __restrict__ d_gb) {
+    if (threadIdx.x != 0) return;
+    uint32_t mt[624];
+    int mti;
+    for (int i = 0; i < 624; i++) mt[i] = drows[blockIdx.x].mt[i];
+    mti = drows[blockIdx.x].mti;
+    for (int i = 0; i < 16; i++) d_rand[blockIdx.x * 16 + i] = mt_random(mt, &mti);
+    for (int i = 0; i < 16; i++)
+        d_gb[blockIdx.x * 16 + i] = mt_genrand32(mt, &mti) >> (32 - 13);
+}
+
+// ---------------------------------------------------------------------------
+// The device-driven decode: grid = K blocks (1 per row), 1024 threads.
+// Every __syncthreads sits on a block-uniform branch (n_ors is param-derived,
+// s_err is shared and read only after the previous sync), so no thread can
+// skip a sync -> no deadlock.
+// ---------------------------------------------------------------------------
+__global__ void decode_device_kernel(DevRow* __restrict__ drows,
+                                     DBox* __restrict__ dfast,
+                                     char* __restrict__ dslots, int n_items,
+                                     const int* __restrict__ step_ti,
+                                     const int* __restrict__ ors_off,
+                                     const int* __restrict__ ors_n,
+                                     const DPoint* __restrict__ ors_tab,
+                                     int n_steps, int L, int W, int H,
+                                     double eps, int first_fit) {
+    __shared__ uint8_t s_bits[DEV_CAP_CAND * 6];
+    __shared__ uint32_t s_mt[624];
+    __shared__ int s_mti;
+    __shared__ int s_nfast;
+    __shared__ int s_err;
+
+    const int tid = threadIdx.x;
+    DevRow* row = drows + blockIdx.x;
+    DBox* fast = dfast + (size_t)blockIdx.x * n_items;
+    char* slot = dslots + (size_t)blockIdx.x
+                 * (2 * sizeof(int) + (size_t)n_items * sizeof(DPlaced));
+    int* slot_nplaced = reinterpret_cast<int*>(slot);
+    int* slot_err = slot_nplaced + 1;
+    DPlaced* slot_placed = reinterpret_cast<DPlaced*>(slot + 2 * sizeof(int));
+
+    if (tid < 624) s_mt[tid] = row->mt[tid];
+    if (tid == 0) {
+        s_mti = row->mti;
+        s_nfast = 0;
+        s_err = 0;
+        // per-pass reset (decode_pass fresh locals / run_batch row clear)
+        row->n_cand = 1;
+        row->cand[0] = pack_pt(0, 0, 0);
+        *slot_nplaced = 0;
+        *slot_err = 0;
+    }
+    __syncthreads();
+
+    int n_placed = 0;   // thread-0 counter, published to the slot at the end
+    int n_fast = 0;     // thread-0 counter, published via s_nfast per step
+
+    for (int s = 0; s < n_steps; s++) {
+        const int ti = step_ti[s];
+        const int n_ors = ors_n[ti];
+        if (n_ors == 0 || s_err != 0) {       // uniform: frozen
+            __syncthreads();                   // "if (ors.empty()) continue"
+            continue;
+        }
+        const DPoint* ors = ors_tab + ors_off[ti];
+        const int n_cand = row->n_cand;
+        const int n_pairs = n_cand * n_ors;
+        // pair loop: one thread per (candidate, orientation), candidate-major
+        // -- the same order as decode_pass's `feas` list.
+        for (int t = tid; t < n_pairs; t += DEV_BLOCK) {
+            const int ci = t / n_ors;
+            const int oi = t - ci * n_ors;
+            const uint64_t key = row->cand[ci];
+            s_bits[t] = (uint8_t)(check_feasible_one_dev(
+                (int)(key & DEV_MASK21),
+                (int)((key >> 21) & DEV_MASK21),
+                (int)(key >> 42),
+                ors[oi], fast, s_nfast, L, W, H) ? 1 : 0);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            // serial filter, candidate-major (== frozen feas order): count +
+            // first feasible; the pick needs exactly ONE entry (feas[0] or
+            // feas[idx]), so no full feas list is materialized.
+            int cnt = 0, fx = 0, fy = 0, fz = 0, foi = 0;
+            for (int ci = 0; ci < n_cand; ci++) {
+                const uint64_t key = row->cand[ci];
+                const int x = (int)(key & DEV_MASK21);
+                const int y = (int)((key >> 21) & DEV_MASK21);
+                const int z = (int)(key >> 42);
+                for (int oi = 0; oi < n_ors; oi++)
+                    if (s_bits[ci * n_ors + oi]) {
+                        if (cnt == 0) { fx = x; fy = y; fz = z; foi = oi; }
+                        cnt++;
+                    }
+            }
+            if (cnt > 0) {
+                int px = fx, py = fy, pz = fz, poi = foi;
+                if (!(first_fit || eps == 0.0)) {      // frozen pick logic
+                    if (mt_random(s_mt, &s_mti) >= 1.0 - eps) {
+                        const int idx = mt_randrange(s_mt, &s_mti, cnt);
+                        if (idx > 0) {                 // find feas[idx] (0-based,
+                            int seen = 0;              // host semantics)
+                            for (int ci = 0; ci < n_cand && seen <= idx; ci++) {
+                                const uint64_t key = row->cand[ci];
+                                const int x = (int)(key & DEV_MASK21);
+                                const int y = (int)((key >> 21) & DEV_MASK21);
+                                const int z = (int)(key >> 42);
+                                for (int oi = 0; oi < n_ors; oi++)
+                                    if (s_bits[ci * n_ors + oi]) {
+                                        if (seen == idx) {
+                                            px = x; py = y; pz = z; poi = oi;
+                                        }
+                                        seen++;
+                                    }
+                            }
+                        }
+                    }
+                }
+                const DPoint& o = ors[poi];
+                slot_placed[n_placed] = DPlaced{px, py, pz, o.x, o.y, o.z, ti};
+                n_placed++;
+                fast[n_fast] = DBox{px, py, pz, px + o.x, py + o.y, pz + o.z};
+                n_fast++;
+                s_nfast = n_fast;
+                // extreme-point update (frozen block mirror):
+                // 1) swallow strictly-inside points (survivors stay sorted)
+                if (n_cand + 8 > DEV_CAP_CAND) {
+                    *slot_err = 2;   // cand capacity overflow -> host abort
+                    s_err = 2;
+                } else {
+                    int n_surv = 0;
+                    for (int ci = 0; ci < n_cand; ci++) {
+                        const uint64_t key = row->cand[ci];
+                        const int x = (int)(key & DEV_MASK21);
+                        const int y = (int)((key >> 21) & DEV_MASK21);
+                        const int z = (int)(key >> 42);
+                        if (!(px < x && x < px + o.x
+                              && py < y && y < py + o.y
+                              && pz < z && z < pz + o.z))
+                            row->cand_merge[n_surv++] = key;
+                    }
+                    // 2) the 8 corners, packed + insertion-sorted
+                    uint64_t corner[8];
+                    int nc = 0;
+                    for (int a = 0; a < 2; a++)
+                        for (int b = 0; b < 2; b++)
+                            for (int c = 0; c < 2; c++)
+                                corner[nc++] = pack_pt(px + a * o.x,
+                                                       py + b * o.y,
+                                                       pz + c * o.z);
+                    for (int i = 1; i < 8; i++) {
+                        const uint64_t v = corner[i];
+                        int j = i - 1;
+                        while (j >= 0 && corner[j] > v) {
+                            corner[j + 1] = corner[j];
+                            j--;
+                        }
+                        corner[j + 1] = v;
+                    }
+                    // 3) 2-list merge + adjacent dedup -> sorted unique,
+                    //    == sort_dedup_pt (unique+sorted result is
+                    //    algorithm-independent; equal keys only at the list
+                    //    boundary, hence adjacent, hence dedup-safe)
+                    int i = 0, j = 0, m = 0;
+                    while (i < n_surv && j < 8)
+                        row->cand[m++] = (row->cand_merge[i] <= corner[j])
+                                             ? row->cand_merge[i++]
+                                             : corner[j++];
+                    while (i < n_surv) row->cand[m++] = row->cand_merge[i++];
+                    while (j < 8) row->cand[m++] = corner[j++];
+                    int u = 0;
+                    for (int v = 0; v < m; v++)
+                        if (u == 0 || row->cand[v] != row->cand[u - 1])
+                            row->cand[u++] = row->cand[v];
+                    row->n_cand = u;
+                }
+            }
+        }
+        __syncthreads();   // publish row->n_cand/cand, s_nfast to next step
+    }
+
+    __syncthreads();
+    // RNG state persists across passes: write back (only thread 0 drew).
+    if (tid < 624) row->mt[tid] = s_mt[tid];
+    if (tid == 0) {
+        row->mti = s_mti;
+        *slot_nplaced = n_placed;
+    }
+}
+
+// Host-side manager for the 2b buffers: one-time instance tables + K row
+// states; per pass = 1 launch + 1 sync + 1 D2H (0 H2D).
+struct CudaDeviceBackend {
+    DevRow* d_rows = nullptr;
+    DBox* d_fast = nullptr;
+    char* d_slots = nullptr;
+    int* d_step_ti = nullptr;
+    int* d_ors_off = nullptr;
+    int* d_ors_n = nullptr;
+    DPoint* d_ors = nullptr;
+    int K = 0, n_items = 0, n_types = 0, n_ors_total = 0;
+    int L = 0, W = 0, H = 0;
+    double eps = 0.0;
+    int first_fit = 0;
+
+    static void check(const char* what, cudaError_t e) {
+        if (e == cudaSuccess) return;
+        std::fprintf(stderr, "cuda %s: %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+
+    size_t slot_bytes() const {
+        return 2 * sizeof(int) + (size_t)n_items * sizeof(DPlaced);
+    }
+
+    void init(const plp::Instance& inst, int seed, int k, double eps_,
+              bool ff, const std::string& order) {
+        K = k;
+        L = inst.L; W = inst.W; H = inst.H;
+        eps = eps_;
+        first_fit = ff ? 1 : 0;
+        n_types = (int)inst.items.size();
+        if (L > 0x1FFFFF || W > 0x1FFFFF || H > 0x1FFFFF) {
+            std::fprintf(stderr,
+                         "--device: container dims exceed the 21-bit pack "
+                         "(L=%d W=%d H=%d)\n", L, W, H);
+            std::exit(2);
+        }
+        const auto seq = plp::item_sequence(inst, order);
+        n_items = (int)seq.size();
+        std::vector<std::vector<plp::Pt>> orients;
+        orients.reserve(n_types);
+        for (const auto& it : inst.items)
+            orients.push_back(plp::orientations(it));
+        std::vector<int> step_ti(n_items), ors_off(n_types), ors_n(n_types);
+        size_t tot = 0;
+        for (int t = 0; t < n_types; t++) {
+            ors_off[t] = (int)tot;
+            ors_n[t] = (int)orients[t].size();
+            tot += orients[t].size();
+        }
+        n_ors_total = (int)tot;
+        std::vector<DPoint> ors_flat(n_ors_total);
+        for (int t = 0; t < n_types; t++)
+            for (size_t i = 0; i < orients[t].size(); i++)
+                ors_flat[ors_off[t] + i] = {orients[t][i][0],
+                                            orients[t][i][1],
+                                            orients[t][i][2]};
+        for (int s = 0; s < n_items; s++) step_ti[s] = seq[s].first;
+        check("dev rows malloc", cudaMalloc(&d_rows, (size_t)K * sizeof(DevRow)));
+        check("dev fast malloc",
+              cudaMalloc(&d_fast, (size_t)K * n_items * sizeof(DBox)));
+        check("dev slots malloc", cudaMalloc(&d_slots, (size_t)K * slot_bytes()));
+        check("dev step malloc", cudaMalloc(&d_step_ti, n_items * sizeof(int)));
+        check("dev orsoff malloc", cudaMalloc(&d_ors_off, n_types * sizeof(int)));
+        check("dev orsn malloc", cudaMalloc(&d_ors_n, n_types * sizeof(int)));
+        check("dev ors malloc", cudaMalloc(&d_ors, n_ors_total * sizeof(DPoint)));
+        // Host mirror of the per-pass start state (mt is overwritten by
+        // dev_rng_init_kernel before the first decode kernel runs).
+        std::vector<DevRow> host_rows(K);
+        for (int r = 0; r < K; r++) {
+            host_rows[r].n_cand = 1;
+            host_rows[r].cand[0] = pack_pt(0, 0, 0);
+        }
+        check("dev h2d rows",
+              cudaMemcpy(d_rows, host_rows.data(), (size_t)K * sizeof(DevRow),
+                         cudaMemcpyHostToDevice));
+        check("dev memset fast",
+              cudaMemset(d_fast, 0, (size_t)K * n_items * sizeof(DBox)));
+        check("dev memset slots", cudaMemset(d_slots, 0, (size_t)K * slot_bytes()));
+        check("dev h2d step", cudaMemcpy(d_step_ti, step_ti.data(),
+                                         n_items * sizeof(int),
+                                         cudaMemcpyHostToDevice));
+        check("dev h2d orsoff", cudaMemcpy(d_ors_off, ors_off.data(),
+                                           n_types * sizeof(int),
+                                           cudaMemcpyHostToDevice));
+        check("dev h2d orsn", cudaMemcpy(d_ors_n, ors_n.data(),
+                                         n_types * sizeof(int),
+                                         cudaMemcpyHostToDevice));
+        check("dev h2d ors", cudaMemcpy(d_ors, ors_flat.data(),
+                                        n_ors_total * sizeof(DPoint),
+                                        cudaMemcpyHostToDevice));
+        dev_rng_init_kernel<<<K, 32>>>(d_rows, (uint64_t)seed);
+        check("dev rng init", cudaGetLastError());
+        check("dev rng init sync", cudaDeviceSynchronize());
+    }
+
+    // One pass: 1 launch + 1 sync (0 H2D -- all row state is device-resident).
+    void run_pass() {
+        decode_device_kernel<<<K, DEV_BLOCK>>>(
+            d_rows, d_fast, d_slots, n_items, d_step_ti, d_ors_off, d_ors_n,
+            d_ors, n_items, L, W, H, eps, first_fit);
+        check("dev kernel", cudaGetLastError());
+        check("dev sync", cudaDeviceSynchronize());
+    }
+
+    // One D2H per pass: the K-row slot slab; fills per-row placed + err.
+    void fetch(std::vector<std::vector<plp::PlacedBox>>& out, int& err_any) {
+        std::vector<unsigned char> host((size_t)K * slot_bytes());
+        check("dev d2h slots",
+              cudaMemcpy(host.data(), d_slots, host.size(),
+                         cudaMemcpyDeviceToHost));
+        out.assign(K, {});
+        err_any = 0;
+        for (int k = 0; k < K; k++) {
+            const unsigned char* p = host.data() + (size_t)k * slot_bytes();
+            int n = 0, e = 0;
+            std::memcpy(&n, p, sizeof(int));
+            std::memcpy(&e, p + sizeof(int), sizeof(int));
+            if (e != 0) err_any = e;
+            auto& v = out[k];
+            v.resize(n);
+            const DPlaced* sp =
+                reinterpret_cast<const DPlaced*>(p + 2 * sizeof(int));
+            for (int i = 0; i < n; i++)
+                v[i] = {sp[i].x, sp[i].y, sp[i].z, sp[i].w, sp[i].d,
+                        sp[i].h, sp[i].item_type};
+        }
+    }
+
+    ~CudaDeviceBackend() {
+        cudaFree(d_rows);
+        cudaFree(d_fast);
+        cudaFree(d_slots);
+        cudaFree(d_step_ti);
+        cudaFree(d_ors_off);
+        cudaFree(d_ors_n);
+        cudaFree(d_ors);
+    }
+};
+
+// Mirror of run_batch for K device-driven rows: row k = PyRng(seed + k)
+// (state on device), per-row packings, per-row D4' acceptance/best selection
+// (frozen semantics, host). Rows stay in lockstep (same pass count).
+std::vector<plp::RunResult> run_device(const plp::Instance& inst, int seed,
+                                       int K, double time_limit_s, double eps,
+                                       double* theta, const std::string& order,
+                                       bool first_fit, bool single_pass,
+                                       CudaDeviceBackend& be) {
+    be.init(inst, seed, K, eps, first_fit, order);
+    auto t0 = std::chrono::steady_clock::now();
+    struct Pack {
+        long long volume;
+        int n;
+        double score;
+        std::vector<plp::PlacedBox> placed;
+    };
+    std::vector<std::vector<Pack>> packings(K);
+    std::vector<std::vector<plp::PlacedBox>> pass_out;
+    int k = 0;
+    for (;;) {
+        be.run_pass();
+        k++;
+        int err = 0;
+        be.fetch(pass_out, err);
+        if (err != 0) {
+            std::fprintf(stderr,
+                         "device decode error flag %d (cand capacity / state "
+                         "overflow?)\n", err);
+            std::exit(1);
+        }
+        for (int r = 0; r < K; r++) {
+            long long vol = 0;
+            for (const auto& b : pass_out[r]) vol += 1LL * b.w * b.d * b.h;
+            packings[r].push_back(Pack{vol, (int)pass_out[r].size(),
+                                       plp::stability_score(pass_out[r]),
+                                       std::move(pass_out[r])});
+        }
+        double el = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+        if (single_pass || el >= time_limit_s) break;
+    }
+    std::vector<plp::RunResult> results(K);
+    for (int r = 0; r < K; r++) {
+        const auto& pk = packings[r];
+        std::vector<const Pack*> accepted;
+        for (const auto& p : pk)
+            if (theta == nullptr || p.score >= *theta) accepted.push_back(&p);
+        // D4': highest volume among accepted; if none accepted, overall best
+        // (fallback). Ties keep the earliest packing (strict > only).
+        const Pack* best;
+        size_t pool_end;
+        if (accepted.empty()) {
+            best = &pk.front();
+            pool_end = pk.size();
+        } else {
+            best = accepted.front();
+            pool_end = accepted.size();
+        }
+        for (size_t i = 1; i < pool_end; i++) {
+            const Pack* p = accepted.empty() ? &pk[i] : accepted[i];
+            if (p->volume > best->volume || (p->volume == best->volume && p->n > best->n))
+                best = p;
+        }
+        plp::RunResult& res = results[r];
+        for (const auto& b : best->placed)
+            res.placements.push_back({b.item_type, b.x, b.y, b.z, b.w, b.d, b.h});
+        res.n_boxes = best->n;
+        res.volume = best->volume;
+        res.score = best->score;
+        res.fallback = accepted.empty();
+        res.n_passes = k;
+        res.seed = seed + r;
+        res.time_s = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+    }
+    return results;
+}
+
+// --rngdump N: device MT19937 corner check. Row k = seed k (as in runs):
+// 16 random() + 16 getrandbits(13) on device vs the frozen host plp::PyRng,
+// word for word (same probe as selftest()). No instance needed.
+void rngdump(int N) {
+    if (N < 1) {
+        std::fprintf(stderr, "--rngdump N must be >= 1\n");
+        std::exit(2);
+    }
+    DevRow* d_rows = nullptr;
+    double* d_rand = nullptr;
+    uint32_t* d_gb = nullptr;
+    CudaDeviceBackend::check("rngdump rows",
+                             cudaMalloc(&d_rows, (size_t)N * sizeof(DevRow)));
+    CudaDeviceBackend::check("rngdump memset",
+                             cudaMemset(d_rows, 0, (size_t)N * sizeof(DevRow)));
+    CudaDeviceBackend::check("rngdump rand",
+                             cudaMalloc(&d_rand, (size_t)N * 16 * sizeof(double)));
+    CudaDeviceBackend::check("rngdump gb",
+                             cudaMalloc(&d_gb, (size_t)N * 16 * sizeof(uint32_t)));
+    dev_rng_init_kernel<<<N, 32>>>(d_rows, 0);
+    dev_rngdump_kernel<<<N, 32>>>(d_rows, d_rand, d_gb);
+    CudaDeviceBackend::check("rngdump launch", cudaGetLastError());
+    CudaDeviceBackend::check("rngdump sync", cudaDeviceSynchronize());
+    std::vector<double> hr((size_t)N * 16);
+    std::vector<uint32_t> hg((size_t)N * 16);
+    CudaDeviceBackend::check("rngdump d2h rand",
+                             cudaMemcpy(hr.data(), d_rand, hr.size() * sizeof(double),
+                                        cudaMemcpyDeviceToHost));
+    CudaDeviceBackend::check("rngdump d2h gb",
+                             cudaMemcpy(hg.data(), d_gb, hg.size() * sizeof(uint32_t),
+                                        cudaMemcpyDeviceToHost));
+    bool ok = true;
+    for (int k = 0; k < N; k++) {
+        plp::PyRng rng((uint64_t)k);
+        bool row_ok = true;
+        for (int i = 0; i < 16; i++) {
+            const double h = rng.random();
+            if (hr[(size_t)k * 16 + i] != h) {
+                row_ok = false;
+                std::fprintf(stderr, "row %d random[%d]: host %s dev %s\n", k, i,
+                             plp::py_repr(h).c_str(),
+                             plp::py_repr(hr[(size_t)k * 16 + i]).c_str());
+            }
+        }
+        for (int i = 0; i < 16; i++) {
+            const uint32_t h = rng.getrandbits(13);
+            if (hg[(size_t)k * 16 + i] != h) {
+                row_ok = false;
+                std::fprintf(stderr, "row %d getrandbits[%d]: host %u dev %u\n",
+                             k, i, h, hg[(size_t)k * 16 + i]);
+            }
+        }
+        std::printf("SEED %u: %s\n", (unsigned)k, row_ok ? "PASS" : "FAIL");
+        ok = ok && row_ok;
+    }
+    cudaFree(d_rows);
+    cudaFree(d_rand);
+    cudaFree(d_gb);
+    std::printf("RNGDUMP: %s\n", ok ? "PASS" : "FAIL");
+    if (!ok) std::exit(1);
+}
+
 // --selftest: host-only RNG + float-format cross-check blocks, identical to
 // plp_gpu.cpp (kept in sync). Makes the CUDA binary self-verifiable on Spark
 // without an instance file; the reference is gpu/make_selftest_ref.py.
@@ -531,8 +1145,8 @@ void usage(const char* prog) {
                  "usage: %s <instance> [--seed N] [--time S] [--eps F] "
                  "[--theta F | --no-theta]\n"
                  "                 [--order volume|input] [--first-fit] "
-                 "[--single-pass] [--batch K] [--json]\n"
-                 "       %s --selftest\n",
+                 "[--single-pass] [--batch K] [--device K] [--json]\n"
+                 "       %s --selftest | --rngdump N\n",
                  prog, prog);
 }
 
@@ -545,6 +1159,7 @@ int main(int argc, char** argv) {
     double time_s = 300.0, eps = EPS_QUALITY, theta = THETA;
     bool no_theta = false, first_fit = false, single_pass = false, as_json = false;
     int batch = 0;   // 2a: K independent rows (row k = PyRng(seed + k)); 0 = off
+    int device = 0;  // 2b: K device-driven rows (state on device); 0 = off
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -556,6 +1171,10 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--selftest") { selftest(); return 0; }
+        else if (a == "--rngdump") {
+            rngdump(std::atoi(next(a.c_str()).c_str()));
+            return 0;
+        }
         else if (a == "--seed") seed = std::atoi(next(a.c_str()).c_str());
         else if (a == "--time") time_s = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--eps") eps = std::strtod(next(a.c_str()).c_str(), nullptr);
@@ -565,6 +1184,7 @@ int main(int argc, char** argv) {
         else if (a == "--first-fit") first_fit = true;
         else if (a == "--single-pass") single_pass = true;
         else if (a == "--batch") batch = std::atoi(next(a.c_str()).c_str());
+        else if (a == "--device") device = std::atoi(next(a.c_str()).c_str());
         else if (a == "--json") as_json = true;
         else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] != '-') {
@@ -603,6 +1223,33 @@ int main(int argc, char** argv) {
                                  no_theta ? nullptr : &theta, order,
                                  first_fit, single_pass, be);
         std::cout << "{\"K\": " << batch << ", \"n_passes\": "
+                  << results[0].n_passes << ", \"time_s\": "
+                  << py_repr(results[0].time_s) << ", \"rows\": [";
+        for (size_t r = 0; r < results.size(); r++) {
+            if (r) std::cout << ", ";
+            std::cout << to_json(results[r]);
+        }
+        std::cout << "]}\n";
+        return 0;
+    }
+    if (device > 0) {
+        if (!as_json) {
+            std::fprintf(stderr, "--device requires --json\n");
+            return 2;
+        }
+        if (batch > 0) {
+            std::fprintf(stderr, "--device and --batch are mutually exclusive\n");
+            return 2;
+        }
+        if (device < 1 || device > K_MAX) {
+            std::fprintf(stderr, "--device K must be in [1, %d]\n", K_MAX);
+            return 2;
+        }
+        CudaDeviceBackend be;
+        auto results = run_device(inst, seed, device, time_s, eps,
+                                  no_theta ? nullptr : &theta, order,
+                                  first_fit, single_pass, be);
+        std::cout << "{\"K\": " << device << ", \"n_passes\": "
                   << results[0].n_passes << ", \"time_s\": "
                   << py_repr(results[0].time_s) << ", \"rows\": [";
         for (size_t r = 0; r < results.size(); r++) {
