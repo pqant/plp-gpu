@@ -675,11 +675,25 @@ __global__ void dev_rngdump_kernel(const DevRow* __restrict__ drows,
 //     union (#{values smaller than it}) -> parallel writes (survivors are
 //     read from s_cmerge, so the s_cand rewrite has no in-place race).
 //     Result == sort_dedup_pt (unique+sorted is canonical).
-// The pick second pass (idx > 0) and ALL RNG draws stay on thread 0 (same
-// condition, order and double expression as the frozen host logic). Every
-// __syncthreads sits on a block-uniform branch (s_cnt/s_upd/s_err are
-// shared and read only after the previous sync), so no thread can skip a
-// sync -> no deadlock.
+// Turn 7b: the pick second pass (idx > 0) is a PARALLEL select of the
+// idx-th (0-based) set bit of s_bits -- pair order == the host feas list
+// order. The pair order is j-major: group j = the CONTIGUOUS block of
+// pairs [1024j, 1024j+1024), then warp, then lane -- so the select mirrors
+// that hierarchy exactly: L1 per-group block totals (warp butterfly +
+// thread-0 combine, the filter's 4-chunk pattern per group) + thread-0
+// scan -> group G and its base; L2 per-warp totals inside G + warp-0
+// exclusive scan -> warp W; an inclusive lane scan in the target warp ->
+// the one lane publishing (px,py,pz,oi) to shared. (A per-warp total over
+// ALL groups is NOT a contiguous interval of the set-bit order -- a warp
+// owns pairs {w*32+lane+1024j}, i.e. one 32-pair slice per group, so the
+// groups interleave; that ordering assumption was the v1 bug, caught by
+// the parity gate when n_pairs > 1024.)
+// ALL RNG draws stay on thread 0 (same condition, order and double
+// expression as the frozen host logic; s_selpick/s_idx published). Every
+// __syncthreads sits on a block-uniform branch (s_cnt/s_selpick/s_upd/
+// s_err are shared and read only after the previous sync) and every shfl
+// is full-mask + unconditional (guide B.22: inactive target lane ->
+// undefined), so no thread can skip a sync -> no deadlock.
 // ---------------------------------------------------------------------------
 __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                                      DBox* __restrict__ dfast,
@@ -703,7 +717,8 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
     __shared__ int s_wcnt[32], s_wmin[32];   // filter partials
     __shared__ int s_wsum[32], s_wbase[32], s_chunktot[4];  // scan scratch
     __shared__ int s_cnt, s_fmin;
-    __shared__ int s_px, s_py, s_pz, s_ox, s_oy, s_oz;     // pick publish
+    __shared__ int s_px, s_py, s_pz, s_poi, s_ox, s_oy, s_oz;  // pick publish
+    __shared__ int s_selpick, s_idx, s_selwarp, s_gbase;  // Turn 7b select
     __shared__ int s_upd;
     __shared__ uint64_t s_corner[8];
     __shared__ int s_kept[8], s_cout[8];
@@ -816,41 +831,128 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
         if (tid == 0) {
             // pick (frozen logic): feas[0], or feas[idx] with
             // idx = randrange(cnt) -- RNG draws thread-0 only, same order and
-            // conditions as the host decode_pass.
+            // conditions as the host decode_pass. Turn 7b: when idx > 0 the
+            // idx-th entry is located by the block-parallel select below
+            // (pair order == host feas order); the tentative feas[0]
+            // coordinates are published so the no-select paths keep working.
             const uint64_t fkey = s_cand[s_fmin >> 3];
-            int px = (int)(fkey & DEV_MASK21);
-            int py = (int)((fkey >> 21) & DEV_MASK21);
-            int pz = (int)(fkey >> 42);
-            int poi = s_fmin & 7;
+            s_px = (int)(fkey & DEV_MASK21);
+            s_py = (int)((fkey >> 21) & DEV_MASK21);
+            s_pz = (int)(fkey >> 42);
+            s_poi = s_fmin & 7;
+            s_selpick = 0;
             if (!(first_fit || eps == 0.0)) {
                 if (mt_random(s_mt, &s_mti) >= 1.0 - eps) {
                     const int idx = mt_randrange(s_mt, &s_mti, s_cnt);
-                    if (idx > 0) {                 // find feas[idx] (0-based,
-                        int seen = 0;              // host semantics)
-                        for (int ci = 0; ci < n_cand && seen <= idx; ci++) {
-                            const uint64_t key = s_cand[ci];
-                            const int x = (int)(key & DEV_MASK21);
-                            const int y = (int)((key >> 21) & DEV_MASK21);
-                            const int z = (int)(key >> 42);
-                            for (int oi = 0; oi < n_ors; oi++)
-                                if (s_bits[ci * n_ors + oi]) {
-                                    if (seen == idx) {
-                                        px = x; py = y; pz = z; poi = oi;
-                                    }
-                                    seen++;
-                                }
-                        }
+                    if (idx > 0) {
+                        s_idx = idx;
+                        s_selpick = 1;
                     }
                 }
             }
-            const DPoint& o = ors[poi];
+        }
+        __syncthreads();           // publish s_selpick/s_idx/s_px..s_poi
+        if (s_selpick) {
+            // Turn 7b: select the s_idx-th (0-based) set bit of s_bits --
+            // exactly the host's feas[idx] (pair index p = ci*n_ors + oi).
+            // Hierarchy == pair order: group j = the contiguous block of
+            // pairs [1024j, 1024j+1024), then warp, then lane. Scratch
+            // (the filter/merge phases' slots, free here -- separated by
+            // syncs): s_wsum[0..nJ) group totals, s_wcnt warp partials,
+            // s_wbase warp bases, s_selwarp = (G<<5)|W, s_gbase.
+            const int nJ = (n_pairs + 1023) >> 10;
+            // L1: s_wsum[j] = popcount of group j, in group order -- the
+            // filter's per-chunk pattern per group (warp butterfly ->
+            // thread-0 combine; the barrier keeps the next group's s_wcnt
+            // write off this group's read).
+            for (int j = 0; j < nJ; j++) {
+                const int p = tid + 1024 * j;
+                int c = (p < n_pairs) ? (int)s_bits[p] : 0;
+                for (int o = 16; o; o >>= 1)
+                    c += __shfl_down_sync(0xffffffffu, c, o);
+                if (lane == 0) s_wcnt[w] = c;
+                __syncthreads();
+                if (tid == 0) {
+                    int gt = 0;
+                    for (int x = 0; x < 32; x++) gt += s_wcnt[x];
+                    s_wsum[j] = gt;
+                }
+                __syncthreads();   // s_wsum[j] visible; s_wcnt free for j+1
+            }
+            if (tid == 0) {
+                int base = 0;
+                s_gbase = 0;
+                s_selwarp = 0;
+                for (int j = 0; j < nJ; j++) {
+                    if (s_idx >= base && s_idx < base + s_wsum[j]) {
+                        s_gbase = base;
+                        s_selwarp = j << 5;
+                        break;
+                    }
+                    base += s_wsum[j];
+                }
+            }
+            __syncthreads();           // s_gbase / s_selwarp(G) visible
+            const int G = s_selwarp >> 5;
+            {
+                const int p = G * 1024 + tid;
+                int c = (p < n_pairs) ? (int)s_bits[p] : 0;
+                for (int o = 16; o; o >>= 1)
+                    c += __shfl_down_sync(0xffffffffu, c, o);
+                if (lane == 0) s_wcnt[w] = c;
+            }
+            __syncthreads();
+            if (w == 0) {
+                const int x = s_wcnt[lane];
+                int inc = x;
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int u = __shfl_up_sync(0xffffffffu, inc, o);
+                    if (lane >= o) inc += u;
+                }
+                s_wbase[lane] = inc - x;
+                const int base = inc - x;
+                if (s_idx - s_gbase >= base
+                    && s_idx - s_gbase < base + x)
+                    // (G<<5) == (s_selwarp & ~0x1f): s_selwarp is j<<5 from L1
+                    // (low 5 bits 0), and G = s_selwarp>>5 was read at line 896,
+                    // i.e. BEFORE the __syncthreads() at 904. Writing from
+                    // registers avoids the in-block LDS/STS of s_selwarp that
+                    // racecheck flagged (all warp-0 lanes load it via the
+                    // s_idx 64-bit pair while one lane stores it).
+                    s_selwarp = (G << 5) | (int)lane;
+            }
+            __syncthreads();           // s_selwarp=(G<<5)|W / s_wbase visible
+            const int W = s_selwarp & 0x1f;
+            if (w == W) {
+                const int p = G * 1024 + tid;
+                const int b = (p < n_pairs) ? (int)s_bits[p] : 0;
+                const int oin = s_idx - s_gbase - s_wbase[w];
+                int pre = b;
+                for (int d = 1; d < 32; d <<= 1) {
+                    const int u = __shfl_up_sync(0xffffffffu, pre, d);
+                    if (lane >= d) pre += u;
+                }
+                if (b && pre - b == oin) {   // the s_idx-th bit
+                    const int ci = p / n_ors;
+                    const int oi = p - ci * n_ors;
+                    const uint64_t key = s_cand[ci];
+                    s_px = (int)(key & DEV_MASK21);
+                    s_py = (int)((key >> 21) & DEV_MASK21);
+                    s_pz = (int)(key >> 42);
+                    s_poi = oi;
+                }
+            }
+            __syncthreads();           // final s_px..s_poi visible
+        }
+        if (tid == 0) {
+            const int px = s_px, py = s_py, pz = s_pz;
+            const DPoint& o = ors[s_poi];
             slot_placed[n_placed] = DPlaced{px, py, pz, o.x, o.y, o.z, ti};
             n_placed++;
             fast[n_fast] = DBox{px, py, pz, px + o.x, py + o.y, pz + o.z};
             n_fast++;
             s_nfast = n_fast;
             // publish the pick for the block-parallel update phase
-            s_px = px; s_py = py; s_pz = pz;
             s_ox = o.x; s_oy = o.y; s_oz = o.z;
             // extreme-point update (frozen block mirror), block-parallel:
             // survivors = cand \ strictly-inside (frozen predicate) + the 8
@@ -878,7 +980,8 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                 s_err = 2;
             }
         }
-        __syncthreads();           // publish s_px/s_ox/s_corner/s_upd/s_nfast
+        __syncthreads();           // publish s_ox/s_corner/s_upd/s_nfast
+                                   // (s_px..s_poi already published above)
         if (s_upd) {
             // 1) mark + scan + compact (4 chunks of 1024, work-efficient):
             //    compacted survivors keep the original sorted order
