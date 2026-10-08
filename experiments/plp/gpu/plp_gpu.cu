@@ -559,11 +559,14 @@ struct DevRow {
 };
 
 // Result slot, D2H'd with the whole K-row slab once per pass:
-// {n_placed, err, placed[0..n_items)} -- the flexible tail is allocated
-// beyond the static head (byte stride = 2*sizeof(int) + n_items*28).
+// {n_placed, err, score, placed[0..n_items)} -- the flexible tail is
+// allocated beyond the static head (byte stride = 2*sizeof(int) +
+// sizeof(double) + n_items*28). Turn 9: score = device stability_score
+// (stability_kernel writes it; offset 2*sizeof(int), 8-aligned).
 struct DevSlot {
     int n_placed;
     int err;
+    double score;
     DPlaced placed[1];
 };
 
@@ -729,11 +732,15 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
     const int lane = tid & 31;
     DevRow* row = drows + blockIdx.x;
     DBox* fast = dfast + (size_t)blockIdx.x * n_items;
+    // Turn 9: slot head gained `double score` (offset 2*sizeof(int)) ->
+    // stride +8, placed offset 2*sizeof(int) + sizeof(double).
     char* slot = dslots + (size_t)blockIdx.x
-                 * (2 * sizeof(int) + (size_t)n_items * sizeof(DPlaced));
+                 * (2 * sizeof(int) + sizeof(double)
+                    + (size_t)n_items * sizeof(DPlaced));
     int* slot_nplaced = reinterpret_cast<int*>(slot);
     int* slot_err = slot_nplaced + 1;
-    DPlaced* slot_placed = reinterpret_cast<DPlaced*>(slot + 2 * sizeof(int));
+    DPlaced* slot_placed =
+        reinterpret_cast<DPlaced*>(slot + 2 * sizeof(int) + sizeof(double));
 
     if (tid < 624) s_mt[tid] = row->mt[tid];
     if (tid == 0) {
@@ -1085,6 +1092,129 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Turn 9: device FSR -- plp::stability_score off the host (K rows x O(n^2)
+// CPU) into a post-decode kernel. Line-by-line mirror of plp::compute_fsr
+// + plp::stability_score (plp_common.hpp:354-397); the build is
+// --fmad=false, so the double expressions cannot be contracted:
+//   m[i] = RHO * (double)(1LL*w*d*h) / 1.0e6;  load = m;
+//   outer order = host stable_sort by -z == (z desc, index asc) -- the
+//   counting sort below; equal-z k's cannot rest on each other (h >= 1)
+//   so they never touch one another's load, but two k's may both load
+//   onto the same j below -> the serial (z desc, index asc) order is
+//   what the host runs and what is reproduced here;
+//   for k: areas = {(j, ox*oy): j != k, placed[j].z+placed[j].h == bk.z,
+//   ox > 0, oy > 0}  (ll casts 1:1 with the host); total = sum (integer,
+//   order-independent); if (total > 0): load[j] += load[k] * (double)a /
+//   (double)total;
+//   fsr[i] = (MU/A_LAT_G) * load[i] / m[i];  score = #{fsr >= 1.0} / n;
+//   empty slot -> 0.0 (host: placed.empty() -> 0.0).
+// Structure: outer loop SERIAL (every thread sees k = s_ord[kk],
+// warp-uniform), inner j-scan PARALLEL (n <= 136 < 1024: one box per
+// thread, distinct writes), thread-0 sums are the only serial chains
+// (n integer adds over pipelined L1 loads). NO SHFL / butterfly
+// (Turn 8: per-element collectives at small n cost more than they save).
+// Static shared, cap 256 (BR3_050: n <= 136, H = 220); overflow -> err 3.
+// ---------------------------------------------------------------------------
+constexpr int DEV_FSR_CAP = 256;
+
+__global__ void stability_kernel(char* dslots, int n_items, int H) {
+    const int stride = 2 * (int)sizeof(int) + (int)sizeof(double)
+                       + n_items * (int)sizeof(DPlaced);
+    DevSlot* slot =
+        reinterpret_cast<DevSlot*>(dslots + (size_t)blockIdx.x * stride);
+    const int tid = threadIdx.x;
+    const int n = slot->n_placed;
+
+    __shared__ double s_m[DEV_FSR_CAP];
+    __shared__ double s_load[DEV_FSR_CAP];
+    __shared__ long long s_area[DEV_FSR_CAP];
+    __shared__ int s_ord[DEV_FSR_CAP];
+    __shared__ int s_z[DEV_FSR_CAP];
+    __shared__ int s_cnt[DEV_FSR_CAP];      // z counts, then per-z cursor
+    __shared__ int s_off[DEV_FSR_CAP + 1];  // s_off[z] = #{boxes: z' >= z}
+    __shared__ int s_flag[DEV_FSR_CAP];
+    __shared__ long long s_total;
+
+    if (n > DEV_FSR_CAP || H > DEV_FSR_CAP) {
+        if (tid == 0) slot->err = 3;
+        return;
+    }
+    if (n == 0) {                          // host: placed.empty() -> 0.0
+        if (tid == 0) slot->score = 0.0;
+        return;
+    }
+
+    const DPlaced* placed = slot->placed;
+    DPlaced pj;
+    const bool have = tid < n;
+    if (have) {
+        pj = placed[tid];
+        double m = plp::RHO * (double)(1LL * pj.w * pj.d * pj.h) / 1.0e6;
+        s_m[tid] = m;
+        s_load[tid] = m;                   // host: load = m
+        s_z[tid] = pj.z;
+    }
+    if (tid < H) s_cnt[tid] = 0;
+    __syncthreads();
+
+    // Stable sort by (z desc, index asc) == host std::stable_sort(-z):
+    // s_off[z] = #{boxes: z' >= z}, so the z group (descending order)
+    // occupies [s_off[z+1], s_off[z]) in index-ascending order.
+    // Thread 0, ~2n+2H shared ops (n, H <= 256).
+    if (tid == 0) {
+        for (int i = 0; i < n; i++) s_cnt[s_z[i]]++;
+        s_off[H] = 0;
+        for (int z = H - 1; z >= 0; z--) s_off[z] = s_off[z + 1] + s_cnt[z];
+        for (int z = 0; z < H; z++) s_cnt[z] = 0;  // reuse as per-z cursor
+        for (int i = 0; i < n; i++) {
+            int z = s_z[i];
+            s_ord[s_off[z + 1] + s_cnt[z]++] = i;
+        }
+    }
+    __syncthreads();
+
+    // Serial outer loop (host `for (int k : idx)`), parallel j-scan.
+    for (int kk = 0; kk < n; kk++) {
+        const int k = s_ord[kk];
+        const DPlaced& bk = placed[k];
+        long long a = 0;
+        if (have && tid != k && pj.z + pj.h == bk.z) {
+            long long ox = dminll((long long)bk.x + bk.w,
+                                  (long long)pj.x + pj.w)
+                           - (long long)dmaxll(bk.x, pj.x);
+            if (ox > 0) {
+                long long oy = dminll((long long)bk.y + bk.d,
+                                      (long long)pj.y + pj.d)
+                               - (long long)dmaxll(bk.y, pj.y);
+                if (oy > 0) a = ox * oy;
+            }
+        }
+        if (have) s_area[tid] = a;         // tid == k (or none) -> 0
+        __syncthreads();
+        if (tid == 0) {
+            long long total = 0;
+            for (int j = 0; j < n; j++) total += s_area[j];
+            s_total = total;
+        }
+        __syncthreads();
+        if (s_total > 0 && have && a > 0)
+            s_load[tid] += s_load[k] * (double)s_area[tid] / (double)s_total;
+    }
+
+    // fsr + count (host: fsr[i] = (MU/A_LAT_G) * load[i] / m[i]; f >= 1.0).
+    if (have) {
+        double fsr = (plp::MU / plp::A_LAT_G) * s_load[tid] / s_m[tid];
+        s_flag[tid] = (fsr >= 1.0) ? 1 : 0;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int c = 0;
+        for (int i = 0; i < n; i++) c += s_flag[i];
+        slot->score = (double)c / (double)n;   // host: (double)c / size
+    }
+}
+
 // Host-side manager for the 2b buffers: one-time instance tables + K row
 // states; per pass = 1 launch + 1 sync + 1 D2H (0 H2D).
 struct CudaDeviceBackend {
@@ -1107,7 +1237,10 @@ struct CudaDeviceBackend {
     }
 
     size_t slot_bytes() const {
-        return 2 * sizeof(int) + (size_t)n_items * sizeof(DPlaced);
+        // Turn 9: + sizeof(double) for the device stability score in the
+        // slot head (fetch reads it at offset 2*sizeof(int)).
+        return 2 * sizeof(int) + sizeof(double)
+               + (size_t)n_items * sizeof(DPlaced);
     }
 
     void init(const plp::Instance& inst, int seed, int k, double eps_,
@@ -1189,33 +1322,43 @@ struct CudaDeviceBackend {
         check("dev rng init sync", cudaDeviceSynchronize());
     }
 
-    // One pass: 1 launch + 1 sync (0 H2D -- all row state is device-resident).
+    // One pass: 2 launches (decode + Turn 9 stability) + 1 sync (0 H2D --
+    // all row state is device-resident; the single sync covers both
+    // kernels, default-stream order).
     void run_pass() {
         decode_device_kernel<<<K, DEV_BLOCK, DEV_SHARED_BYTES>>>(
             d_rows, d_fast, d_slots, n_items, d_step_ti, d_ors_off, d_ors_n,
             d_ors, n_items, L, W, H, eps, first_fit);
         check("dev kernel", cudaGetLastError());
+        stability_kernel<<<K, DEV_BLOCK>>>(d_slots, n_items, H);
+        check("dev stability", cudaGetLastError());
         check("dev sync", cudaDeviceSynchronize());
     }
 
-    // One D2H per pass: the K-row slot slab; fills per-row placed + err.
-    void fetch(std::vector<std::vector<plp::PlacedBox>>& out, int& err_any) {
+    // One D2H per pass: the K-row slot slab; fills per-row placed + err +
+    // the device stability score (Turn 9, offset 2*sizeof(int)).
+    void fetch(std::vector<std::vector<plp::PlacedBox>>& out,
+               std::vector<double>& scores, int& err_any) {
         std::vector<unsigned char> host((size_t)K * slot_bytes());
         check("dev d2h slots",
               cudaMemcpy(host.data(), d_slots, host.size(),
                          cudaMemcpyDeviceToHost));
         out.assign(K, {});
+        scores.assign(K, 0.0);
         err_any = 0;
         for (int k = 0; k < K; k++) {
             const unsigned char* p = host.data() + (size_t)k * slot_bytes();
             int n = 0, e = 0;
+            double sc = 0.0;
             std::memcpy(&n, p, sizeof(int));
             std::memcpy(&e, p + sizeof(int), sizeof(int));
+            std::memcpy(&sc, p + 2 * sizeof(int), sizeof(double));
+            scores[k] = sc;
             if (e != 0) err_any = e;
             auto& v = out[k];
             v.resize(n);
-            const DPlaced* sp =
-                reinterpret_cast<const DPlaced*>(p + 2 * sizeof(int));
+            const DPlaced* sp = reinterpret_cast<const DPlaced*>(
+                p + 2 * sizeof(int) + sizeof(double));
             for (int i = 0; i < n; i++)
                 v[i] = {sp[i].x, sp[i].y, sp[i].z, sp[i].w, sp[i].d,
                         sp[i].h, sp[i].item_type};
@@ -1251,12 +1394,13 @@ std::vector<plp::RunResult> run_device(const plp::Instance& inst, int seed,
     };
     std::vector<std::vector<Pack>> packings(K);
     std::vector<std::vector<plp::PlacedBox>> pass_out;
+    std::vector<double> scores;   // Turn 9: device stability (slab)
     int k = 0;
     for (;;) {
         be.run_pass();
         k++;
         int err = 0;
-        be.fetch(pass_out, err);
+        be.fetch(pass_out, scores, err);
         if (err != 0) {
             std::fprintf(stderr,
                          "device decode error flag %d (cand capacity / state "
@@ -1266,8 +1410,11 @@ std::vector<plp::RunResult> run_device(const plp::Instance& inst, int seed,
         for (int r = 0; r < K; r++) {
             long long vol = 0;
             for (const auto& b : pass_out[r]) vol += 1LL * b.w * b.d * b.h;
+            // Turn 9: host plp::stability_score (O(n^2) CPU) -> slab score
+            // (bit-exact device mirror; parity gate compares the JSON
+            // field as an exact double).
             packings[r].push_back(Pack{vol, (int)pass_out[r].size(),
-                                       plp::stability_score(pass_out[r]),
+                                       scores[r],
                                        std::move(pass_out[r])});
         }
         double el = std::chrono::duration<double>(
