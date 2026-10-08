@@ -701,6 +701,7 @@ __global__ void dev_rngdump_kernel(const DevRow* __restrict__ drows,
 __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                                      DBox* __restrict__ dfast,
                                      char* __restrict__ dslots, int n_items,
+                                     size_t slot_stride,
                                      const int* __restrict__ step_ti,
                                      const int* __restrict__ ors_off,
                                      const int* __restrict__ ors_n,
@@ -732,11 +733,12 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
     const int lane = tid & 31;
     DevRow* row = drows + blockIdx.x;
     DBox* fast = dfast + (size_t)blockIdx.x * n_items;
-    // Turn 9: slot head gained `double score` (offset 2*sizeof(int)) ->
-    // stride +8, placed offset 2*sizeof(int) + sizeof(double).
-    char* slot = dslots + (size_t)blockIdx.x
-                 * (2 * sizeof(int) + sizeof(double)
-                    + (size_t)n_items * sizeof(DPlaced));
+    // Turn 9: slot head gained `double score` (offset 2*sizeof(int)).
+    // Turn 12: stride passed from host (slot_bytes(), 8-byte padded) -- the
+    // `double score` at slot offset 8 requires each slot BASE to be
+    // 8-aligned; the unpadded stride 16+28*n_items is 4 mod 8 for odd
+    // n_items (odd instances, row>0: "misaligned address", BR15 n=141).
+    char* slot = dslots + (size_t)blockIdx.x * slot_stride;
     int* slot_nplaced = reinterpret_cast<int*>(slot);
     int* slot_err = slot_nplaced + 1;
     DPlaced* slot_placed =
@@ -1118,11 +1120,13 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
 // ---------------------------------------------------------------------------
 constexpr int DEV_FSR_CAP = 256;
 
-__global__ void stability_kernel(char* dslots, int n_items, int H) {
-    const int stride = 2 * (int)sizeof(int) + (int)sizeof(double)
-                       + n_items * (int)sizeof(DPlaced);
+__global__ void stability_kernel(char* dslots, int n_items, int H,
+                                 size_t slot_stride) {
+    // Turn 12: stride from host (slot_bytes(), 8-byte padded) -- see
+    // decode_device_kernel (odd n_items -> unpadded stride 4 mod 8 ->
+    // misaligned `double score` at offset 8 for row>0).
     DevSlot* slot =
-        reinterpret_cast<DevSlot*>(dslots + (size_t)blockIdx.x * stride);
+        reinterpret_cast<DevSlot*>(dslots + (size_t)blockIdx.x * slot_stride);
     const int tid = threadIdx.x;
     const int n = slot->n_placed;
 
@@ -1239,8 +1243,13 @@ struct CudaDeviceBackend {
     size_t slot_bytes() const {
         // Turn 9: + sizeof(double) for the device stability score in the
         // slot head (fetch reads it at offset 2*sizeof(int)).
-        return 2 * sizeof(int) + sizeof(double)
-               + (size_t)n_items * sizeof(DPlaced);
+        // Turn 12: 8-byte pad -- the stride must stay 8-aligned: the
+        // `double score` at offset 8 of EVERY slot is misaligned for
+        // row>0 when 16+28*n_items is 4 mod 8 (odd n_items; DPlaced=28B).
+        // Single source of truth: both kernels receive it as slot_stride.
+        const size_t s = 2 * sizeof(int) + sizeof(double)
+                        + (size_t)n_items * sizeof(DPlaced);
+        return (s + 7) & ~(size_t)7;
     }
 
     void init(const plp::Instance& inst, int seed, int k, double eps_,
@@ -1326,11 +1335,13 @@ struct CudaDeviceBackend {
     // all row state is device-resident; the single sync covers both
     // kernels, default-stream order).
     void run_pass() {
+        const size_t slot_stride = slot_bytes();
         decode_device_kernel<<<K, DEV_BLOCK, DEV_SHARED_BYTES>>>(
-            d_rows, d_fast, d_slots, n_items, d_step_ti, d_ors_off, d_ors_n,
+            d_rows, d_fast, d_slots, n_items, slot_stride, d_step_ti,
+            d_ors_off, d_ors_n,
             d_ors, n_items, L, W, H, eps, first_fit);
         check("dev kernel", cudaGetLastError());
-        stability_kernel<<<K, DEV_BLOCK>>>(d_slots, n_items, H);
+        stability_kernel<<<K, DEV_BLOCK>>>(d_slots, n_items, H, slot_stride);
         check("dev stability", cudaGetLastError());
         check("dev sync", cudaDeviceSynchronize());
     }
