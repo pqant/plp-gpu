@@ -161,12 +161,22 @@ def derive(runs, instances, speedup, speedup_source, provenance):
     fsr = factor_test(runs, instances, "V2", "V0", "stability", 10)
     heur = factor_test(runs, instances, "V0", "V3", "volume", 10, vb_single=True)
 
-    # --- volume improvement (V0 GPU vs V1 CPU) ---
+    # --- volume improvement: TITLE = V0 vs V3 (first-fit constructive baseline) ---
+    # D1 decision (maintainer, 2026-10-10; 10-04 with the decision compatible: "%12 volume sentence = V0 vs V3")
+    ff_mean = vsum["V3"]["volume_mean"]  # V3: 1 RUNS/instance (s0, single pass)
+    improvement_pct = (vsum["V0"]["volume_mean"] - ff_mean) / ff_mean * 100
+    # Secondary: V0 vs V1 (GPU vs CPU) -- protocol + in statistical_tests remains
     gpu_total = sum(runs[("V0", i, s)]["volume"]
                     for i in instances for s in range(12))
     cpu_total = sum(runs[("V1", i, s)]["volume"]
                     for i in instances for s in range(12))
-    improvement_pct = (gpu_total - cpu_total) / cpu_total * 100
+    improvement_pct_v0v1 = (gpu_total - cpu_total) / cpu_total * 100
+    per_inst_impr_v0v3 = {
+        i: ((vsum["V0"]["per_instance"][i]["volume_mean"]
+             - runs[("V3", i, 0)]["volume"])
+            / runs[("V3", i, 0)]["volume"] * 100)
+        for i in instances
+    }
     per_inst_impr = {
         i: ((sum(runs[("V0", i, s)]["volume"] for s in range(12))
              - sum(runs[("V1", i, s)]["volume"] for s in range(12)))
@@ -195,8 +205,15 @@ def derive(runs, instances, speedup, speedup_source, provenance):
             "value": {
                 "packed_volume_improvement_percent": round(improvement_pct, 2),
                 "computational_speedup_ratio": speedup,
-                "baseline": "CPU sequential",
+                "baseline": ("first-fit constructive baseline (V3: deterministic, "
+                             "input order, single pass)"),
                 "gpu_hardware": "NVIDIA DGX Spark (GB10, 128GB unified)",
+                # Secondary comparison (kept OPEN; 'GPU > CPU' not written):
+                "volume_change_vs_cpu_percent": round(improvement_pct_v0v1, 2),
+                "volume_change_vs_cpu_note": ("V0 vs V1, 180 matched pairs; NEGATIVE "
+                                              "-- GPU does NOT beat CPU on volume "
+                                              "(parity within 0.7%); see "
+                                              "per_instance_pvalues"),
             },
             "source": "Section 5: Computational experiments and ablation studies",
             "protocol": {
@@ -231,9 +248,11 @@ def derive(runs, instances, speedup, speedup_source, provenance):
                     "stability_mean": round(vsum["V3"]["stability_mean"], 4),
                     "seeds": 1,
                 },
-                "volume_improvement_by_instance_percent": {
+                "v0_vs_v3_volume_change_by_instance_percent": {
+                    i: round(per_inst_impr_v0v3[i], 2) for i in instances},
+                "v0_vs_v1_volume_change_by_instance_percent": {
                     i: round(per_inst_impr[i], 2) for i in instances},
-                "mean_volume_improvement_by_instance_percent": round(
+                "v0_vs_v1_mean_volume_change_by_instance_percent": round(
                     statistics.mean(per_inst_impr.values()), 2),
                 # spec  section 5: "Each variant for mean ± std (contract  section 4) is reported"
                 "variant_stats": {
@@ -270,6 +289,8 @@ def derive(runs, instances, speedup, speedup_source, provenance):
         "metrics": {
             "packed_volume_improvement_percent": f"{improvement_pct:.1f}",
             "computational_speedup_ratio": f"{speedup:g}",
+            "improvement_baseline": "first-fit constructive baseline (V3)",
+            "volume_change_vs_cpu_percent": f"{improvement_pct_v0v1:.1f}",
             "stability_score_gpu": f"{vsum['V0']['stability_mean']:.3f}",
             "stability_score_cpu": f"{vsum['V1']['stability_mean']:.3f}",
         },
@@ -277,6 +298,10 @@ def derive(runs, instances, speedup, speedup_source, provenance):
 
     # --- statistical_tests.json (spec  section 7) ---
     adj_thr = 0.05 / FAMILY
+    per_sig_adj = [i for i, t in gpu["per_instance"].items()
+                   if t["p_adjusted"] < 0.05]
+    per_sig_raw = [i for i, t in gpu["per_instance"].items()
+                   if t["p"] < 0.05]
     tests = {
         "ablation_pvalues": {
             "value": {
@@ -311,10 +336,16 @@ def derive(runs, instances, speedup, speedup_source, provenance):
                 "overall_pvalue": gpu["overall_pvalue"],
                 "bonferroni_adjusted_pvalue": gpu["overall_pvalue_adjusted"],
                 "num_instances_tested": n_inst,
-                "significant_at_005": (
-                    all(pi["p_adjusted"] < 0.05
-                        for pi in gpu["per_instance"].values())
-                    and gpu["overall_pvalue_adjusted"] < 0.05),
+                # Net field-name semantics one-to-one (rewrite safety).
+                # Old 'significant_at_005' (ALL instance x15-adjusted significant AND
+                # overall significant) overall p=6.8e-12 beside 'false' showed -> was removed.
+                "overall_significant_at_005_after_correction":
+                    gpu["overall_pvalue_adjusted"] < 0.05,
+                "instances_significant_at_005_after_x15_correction":
+                    f"{len(per_sig_adj)}/{n_inst}"
+                    + (f" ({', '.join(sorted(per_sig_adj))})" if per_sig_adj else ""),
+                "instances_significant_at_005_uncorrected":
+                    f"{len(per_sig_raw)}/{n_inst}",
             },
             "per_instance": {
                 i: {"p": t["p"], "p_adjusted": t["p_adjusted"],
@@ -337,7 +368,8 @@ def derive(runs, instances, speedup, speedup_source, provenance):
 
     # --- stdout summary (to the log) ---
     print("=== Gate 3.4 statistical summary ===")
-    print(f"improvement (set-total): {improvement_pct:+.2f}%  "
+    print(f"HEADLINE improvement (V0 vs V3 first-fit): {improvement_pct:+.2f}%")
+    print(f"V0 vs V1 (GPU vs CPU): {improvement_pct_v0v1:+.2f}%  "
           f"(instance-mean {statistics.mean(per_inst_impr.values()):+.2f}%)")
     print(f"speedup: {speedup:g}  [{speedup_source}]")
     print(f"GPU   : p_overall={gpu['overall_pvalue']:.3g} "
