@@ -29,6 +29,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -396,6 +397,148 @@ inline double stability_score(const std::vector<PlacedBox>& placed) {
     return (double)c / (double)placed.size();
 }
 
+// ---------------------------------------------------------------------------
+// cp-159: stability reward (published interlocking metrics at selection time).
+// The search objective itself is untouched (decode + FSR acceptance); the
+// weights only re-rank the accepted pool at D4' best-selection. Units are
+// percent-of-container-volume:
+//   key = volume + (w1*M1 + w2*(1 - M2/100)) * (L*W*H/100)
+// With w1 = w2 = 0 the selection is bit-identical to frozen D4' (the metric
+// code below never runs). See fullcampaign/STABILITY_REWARD_BRIEF.md.
+// ---------------------------------------------------------------------------
+
+struct StabilityWeights {
+    double w1 = 0.0, w2 = 0.0;
+    bool on() const { return w1 != 0.0 || w2 != 0.0; }
+};
+
+// M1 (Bischoff & Ratcliff 1995, standard variant; higher better): average
+// number of distinct supporting boxes over elevated boxes (z > 0). s supports
+// b when top(s) == bottom(b) and the xy overlap has positive area. Mirrors
+// blockproof/m1_metric.py::m1_for_placement(refined=False) 1:1 (integer
+// coordinates make the EPS comparisons exact plane/area tests).
+inline double m1_std(const std::vector<PlacedBox>& placed) {
+    std::unordered_map<long long, std::vector<const PlacedBox*>> by_top;
+    std::vector<const PlacedBox*> elevated;
+    for (const auto& b : placed) {
+        by_top[(long long)b.z + b.h].push_back(&b);
+        if (b.z > 0) elevated.push_back(&b);
+    }
+    if (elevated.empty()) return 0.0;
+    long long total = 0;
+    for (const auto* b : elevated) {
+        auto it = by_top.find((long long)b->z);
+        if (it == by_top.end()) continue;
+        for (const auto* s : it->second) {
+            int ox = std::min(b->x + b->w, s->x + s->w) - std::max(b->x, s->x);
+            if (ox <= 0) continue;
+            int oy = std::min(b->y + b->d, s->y + s->d) - std::max(b->y, s->y);
+            if (oy > 0) total++;
+        }
+    }
+    return (double)total / (double)elevated.size();
+}
+
+// M2 (Bischoff & Ratcliff 1995; lower better): % of boxes with fewer than
+// 3 of the 4 lateral sides in contact (box face or container wall). Mirrors
+// m1_metric.py::m2_for_placement 1:1, including the cp-158 dict-key fix
+// (by_x1 keyed at o.x+o.w answers the b's -x side query, etc.).
+inline double m2_pct(const std::vector<PlacedBox>& placed, int L, int W) {
+    if (placed.empty()) return 0.0;
+    std::unordered_map<long long, std::vector<const PlacedBox*>> by_x0, by_x1,
+        by_y0, by_y1;
+    for (const auto& b : placed) {
+        by_x0[b.x].push_back(&b);
+        by_x1[(long long)b.x + b.w].push_back(&b);
+        by_y0[b.y].push_back(&b);
+        by_y1[(long long)b.y + b.d].push_back(&b);
+    }
+    auto ov = [](int a0, int a1, int b0, int b1) {
+        return std::max(0, std::min(a1, b1) - std::max(a0, b0));
+    };
+    // One lateral side: plane candidates from the matching dict; the contact
+    // box o must have the requested face (its + or - face on the plane, as in
+    // the python per-side check) and positive contact area on the tangential
+    // axes (y/z for x-axis sides, x/z for y-axis sides).
+    auto side = [&](const std::vector<const PlacedBox*>& cands, bool x_axis,
+                    bool o_plus_face, long long plane, const PlacedBox& b) {
+        for (const auto* o : cands) {
+            long long lo = x_axis ? o->x : o->y;
+            long long hi = x_axis ? (long long)o->x + o->w : (long long)o->y + o->d;
+            if ((o_plus_face ? hi : lo) != plane) continue;
+            if (x_axis ? (ov(b.y, b.y + b.d, o->y, o->y + o->d) > 0 &&
+                          ov(b.z, b.z + b.h, o->z, o->z + o->h) > 0)
+                       : (ov(b.x, b.x + b.w, o->x, o->x + o->w) > 0 &&
+                          ov(b.z, b.z + b.h, o->z, o->z + o->h) > 0))
+                return true;
+        }
+        return false;
+    };
+    int bad = 0;
+    for (const auto& b : placed) {
+        int contacts = 0;
+        if (b.x <= 0) contacts++;
+        if (b.y <= 0) contacts++;
+        if ((long long)b.x + b.w >= L) contacts++;
+        if ((long long)b.y + b.d >= W) contacts++;
+        long long x1 = (long long)b.x + b.w, y1 = (long long)b.y + b.d;
+        auto q = [&](decltype(by_x0)& d, long long key, bool x_axis, bool o_plus) {
+            auto it = d.find(key);
+            return it != d.end() && side(it->second, x_axis, o_plus, key, b);
+        };
+        if (contacts < 3 && q(by_x1, b.x, true, true)) contacts++;   // o's +x on b's -x
+        if (contacts < 3 && q(by_x0, x1, true, false)) contacts++;   // o's -x on b's +x
+        if (contacts < 3 && q(by_y1, b.y, false, true)) contacts++;  // o's +y on b's -y
+        if (contacts < 3 && q(by_y0, y1, false, false)) contacts++;  // o's -y on b's +y
+        if (contacts < 3) bad++;
+    }
+    return 100.0 * (double)bad / (double)placed.size();
+}
+
+// D4' best-selection over a candidate pool (accepted packings; or the whole
+// pool when none was accepted), shared by plp::run / run_batch / run_device.
+// w1 = w2 = 0 reproduces the frozen scan EXACTLY (volume >, tie on n,
+// earliest kept). With reward on, key = volume + (w1*M1 + w2*(1-M2/100))*V/100
+// decides (strict > keeps the earliest); only packings inside the band
+// volume >= vmax - (w1*4 + |w2|)*V/100 are metric-evaluated -- outside it a
+// packing cannot out-key the max-volume packing for any M1 <= 4 (observed BR
+// pool maxima stay below that; HBal reference 2.08). Pack needs {volume, n,
+// placed}; ties and pool order keep determinism.
+template <class Pack>
+const Pack* select_best(const std::vector<const Pack*>& cand, const Instance& inst,
+                        const StabilityWeights& sw) {
+    const Pack* best = cand.front();
+    if (!sw.on()) {
+        for (size_t i = 1; i < cand.size(); i++) {
+            const Pack* p = cand[i];
+            if (p->volume > best->volume ||
+                (p->volume == best->volume && p->n > best->n))
+                best = p;
+        }
+        return best;
+    }
+    long long vmax = best->volume;
+    for (const auto* p : cand) vmax = std::max(vmax, p->volume);
+    const double V = (double)inst.L * (double)inst.W * (double)inst.H;
+    const double band = (std::fabs(sw.w1) * 4.0 + std::fabs(sw.w2)) * V / 100.0;
+    auto key_of = [&](const Pack* p) -> double {
+        double key = (double)p->volume;
+        if ((double)p->volume >= (double)vmax - band) {
+            double reward = 0.0;
+            if (sw.w1 != 0.0) reward += sw.w1 * m1_std(p->placed);
+            if (sw.w2 != 0.0) reward += sw.w2 * (1.0 - m2_pct(p->placed, inst.L, inst.W) / 100.0);
+            key += reward * (V / 100.0);
+        }
+        return key;
+    };
+    double best_key = key_of(best);
+    for (size_t i = 1; i < cand.size(); i++) {
+        double key = key_of(cand[i]);
+        if (key > best_key) { best_key = key; best = cand[i]; }
+    }
+    return best;
+}
+
 // D1/D3: one decode pass. eps = 0 (or first_fit) -> lexicographically first
 // feasible candidate (deterministic parity regime); eps > 0 -> eps-greedy with
 // the shared PyRng (state persists across passes, as in solver.run).
@@ -462,13 +605,19 @@ struct RunResult {
     int n_passes = 0;
     double time_s = 0.0;
     int seed = 0;
+    // cp-159 stability-reward diagnostics; filled only when the reward is on
+    // (to_json emits them only then, keeping baseline JSON byte-identical).
+    double m1 = 0.0, m2 = 0.0, m1_pool_max = 0.0;
+    bool stab_on = false, stab_diag = false;
 };
 
 // D4' acceptance + best-packing selection; mirrors run()/select_best.
-// theta == nullptr (V2) accepts every packing.
+// theta == nullptr (V2) accepts every packing. cp-159: optional stability
+// reward re-ranks the pool at selection (defaults keep frozen behavior).
 inline RunResult run(const Instance& inst, int seed, double time_limit_s, double eps,
                      double* theta, const std::string& order, bool first_fit,
-                     bool single_pass, FeasibilityBackend& be) {
+                     bool single_pass, FeasibilityBackend& be,
+                     const StabilityWeights& sw = {}, bool stab_diag = false) {
     PyRng rng((uint64_t)seed);
     auto t0 = std::chrono::steady_clock::now();
     struct Pack {
@@ -492,21 +641,15 @@ inline RunResult run(const Instance& inst, int seed, double time_limit_s, double
     for (const auto& p : packings)
         if (theta == nullptr || p.score >= *theta) accepted.push_back(&p);
     // D4': highest volume among accepted; if none accepted, overall best
-    // (fallback). Ties keep the earliest packing (strict > only).
-    const Pack* best;
-    size_t pool_end;
+    // (fallback). Ties keep the earliest packing (strict > only). With the
+    // reward on, the composite key decides (see select_best).
+    std::vector<const Pack*> whole;
     if (accepted.empty()) {
-        best = &packings.front();
-        pool_end = packings.size();
-    } else {
-        best = accepted.front();
-        pool_end = accepted.size();
+        whole.reserve(packings.size());
+        for (const auto& p : packings) whole.push_back(&p);
     }
-    for (size_t i = 1; i < pool_end; i++) {
-        const Pack* p = accepted.empty() ? &packings[i] : accepted[i];
-        if (p->volume > best->volume || (p->volume == best->volume && p->n > best->n))
-            best = p;
-    }
+    const std::vector<const Pack*>& pool = accepted.empty() ? whole : accepted;
+    const Pack* best = select_best(pool, inst, sw);
     RunResult r;
     for (const auto& b : best->placed)
         r.placements.push_back({b.item_type, b.x, b.y, b.z, b.w, b.d, b.h});
@@ -516,6 +659,16 @@ inline RunResult run(const Instance& inst, int seed, double time_limit_s, double
     r.fallback = accepted.empty();
     r.n_passes = k;
     r.seed = seed;
+    if (sw.on()) {
+        r.stab_on = true;
+        r.m1 = m1_std(best->placed);
+        r.m2 = m2_pct(best->placed, inst.L, inst.W);
+        if (stab_diag) {
+            r.stab_diag = true;
+            for (const auto* p : pool)
+                r.m1_pool_max = std::max(r.m1_pool_max, m1_std(p->placed));
+        }
+    }
     r.time_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return r;
 }
@@ -595,8 +748,15 @@ inline std::string to_json(const RunResult& r) {
       << ", \"fallback\": " << (r.fallback ? "true" : "false")
       << ", \"n_passes\": " << r.n_passes
       << ", \"time_s\": " << py_repr(r.time_s)
-      << ", \"seed\": " << r.seed
-      << ", \"placements\": [";
+      << ", \"seed\": " << r.seed;
+    // cp-159: emitted only with the stability reward on (baseline JSON stays
+    // byte-identical to the frozen format).
+    if (r.stab_on) {
+        o << ", \"m1\": " << py_repr(r.m1)
+          << ", \"m2\": " << py_repr(r.m2);
+        if (r.stab_diag) o << ", \"m1_pool_max\": " << py_repr(r.m1_pool_max);
+    }
+    o << ", \"placements\": [";
     for (size_t i = 0; i < r.placements.size(); i++) {
         const auto& p = r.placements[i];
         if (i) o << ", ";

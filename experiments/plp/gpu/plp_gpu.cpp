@@ -71,6 +71,7 @@ void usage(const char* prog) {
                  "[--theta F | --no-theta]\n"
                  "                 [--order volume|input] [--first-fit] "
                  "[--single-pass] [--json]\n"
+                 "                 [--stab-w1 F] [--stab-w2 F] [--stab-diag]\n"
                  "       %s --selftest\n",
                  prog, prog);
 }
@@ -83,6 +84,9 @@ int main(int argc, char** argv) {
     int seed = 0;
     double time_s = 300.0, eps = EPS_QUALITY, theta = THETA;
     bool no_theta = false, first_fit = false, single_pass = false, as_json = false;
+    // cp-159 stability reward (mirrors the CUDA build; see plp_common.hpp).
+    StabilityWeights sw;
+    bool stab_diag = false;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -102,6 +106,9 @@ int main(int argc, char** argv) {
         else if (a == "--order") { order = next(a.c_str()); }
         else if (a == "--first-fit") first_fit = true;
         else if (a == "--single-pass") single_pass = true;
+        else if (a == "--stab-w1") sw.w1 = std::strtod(next(a.c_str()).c_str(), nullptr);
+        else if (a == "--stab-w2") sw.w2 = std::strtod(next(a.c_str()).c_str(), nullptr);
+        else if (a == "--stab-diag") stab_diag = true;
         else if (a == "--json") as_json = true;
         else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] != '-') {
@@ -128,14 +135,16 @@ int main(int argc, char** argv) {
     }
     HostBackend be;
     RunResult r = run(inst, seed, time_s, eps, no_theta ? nullptr : &theta,
-                      order, first_fit, single_pass, be);
+                      order, first_fit, single_pass, be, sw, stab_diag);
     if (as_json) {
         std::cout << to_json(r) << "\n";
     } else {
         std::printf("n_boxes=%d volume_cm3=%lld stability_score=%.4f fallback=%s "
-                    "n_passes=%d time_s=%.3f\n",
+                    "n_passes=%d time_s=%.3f",
                     r.n_boxes, (long long)r.volume, r.score,
                     r.fallback ? "true" : "false", r.n_passes, r.time_s);
+        if (r.stab_on) std::printf(" m1=%.4f m2=%.2f", r.m1, r.m2);
+        std::printf("\n");
     }
     return 0;
 }

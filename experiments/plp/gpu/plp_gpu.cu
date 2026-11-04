@@ -344,7 +344,9 @@ std::vector<plp::RunResult> run_batch(const plp::Instance& inst, int seed,
                                       int K, double time_limit_s, double eps,
                                       double* theta, const std::string& order,
                                       bool first_fit, bool single_pass,
-                                      CudaBatchBackend& be) {
+                                      CudaBatchBackend& be,
+                                      const plp::StabilityWeights& sw,
+                                      bool stab_diag) {
     std::vector<BatchRow> rows;
     rows.reserve(K);
     for (int k = 0; k < K; k++) rows.emplace_back((uint64_t)seed + (uint64_t)k);
@@ -382,21 +384,15 @@ std::vector<plp::RunResult> run_batch(const plp::Instance& inst, int seed,
         for (const auto& p : pk)
             if (theta == nullptr || p.score >= *theta) accepted.push_back(&p);
         // D4': highest volume among accepted; if none accepted, overall best
-        // (fallback). Ties keep the earliest packing (strict > only).
-        const Pack* best;
-        size_t pool_end;
+        // (fallback). Ties keep the earliest packing (strict > only). With the
+        // reward on, the composite key decides (see plp::select_best).
+        std::vector<const Pack*> whole;
         if (accepted.empty()) {
-            best = &pk.front();
-            pool_end = pk.size();
-        } else {
-            best = accepted.front();
-            pool_end = accepted.size();
+            whole.reserve(pk.size());
+            for (const auto& p : pk) whole.push_back(&p);
         }
-        for (size_t i = 1; i < pool_end; i++) {
-            const Pack* p = accepted.empty() ? &pk[i] : accepted[i];
-            if (p->volume > best->volume || (p->volume == best->volume && p->n > best->n))
-                best = p;
-        }
+        const std::vector<const Pack*>& pool = accepted.empty() ? whole : accepted;
+        const Pack* best = plp::select_best(pool, inst, sw);
         plp::RunResult& res = results[r];
         for (const auto& b : best->placed)
             res.placements.push_back({b.item_type, b.x, b.y, b.z, b.w, b.d, b.h});
@@ -406,6 +402,16 @@ std::vector<plp::RunResult> run_batch(const plp::Instance& inst, int seed,
         res.fallback = accepted.empty();
         res.n_passes = k;
         res.seed = seed + r;
+        if (sw.on()) {
+            res.stab_on = true;
+            res.m1 = plp::m1_std(best->placed);
+            res.m2 = plp::m2_pct(best->placed, inst.L, inst.W);
+            if (stab_diag) {
+                res.stab_diag = true;
+                for (const auto* p : pool)
+                    res.m1_pool_max = std::max(res.m1_pool_max, plp::m1_std(p->placed));
+            }
+        }
         res.time_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
     return results;
@@ -1394,7 +1400,9 @@ std::vector<plp::RunResult> run_device(const plp::Instance& inst, int seed,
                                        int K, double time_limit_s, double eps,
                                        double* theta, const std::string& order,
                                        bool first_fit, bool single_pass,
-                                       CudaDeviceBackend& be) {
+                                       CudaDeviceBackend& be,
+                                       const plp::StabilityWeights& sw,
+                                       bool stab_diag) {
     be.init(inst, seed, K, eps, first_fit, order);
     auto t0 = std::chrono::steady_clock::now();
     struct Pack {
@@ -1440,21 +1448,15 @@ std::vector<plp::RunResult> run_device(const plp::Instance& inst, int seed,
         for (const auto& p : pk)
             if (theta == nullptr || p.score >= *theta) accepted.push_back(&p);
         // D4': highest volume among accepted; if none accepted, overall best
-        // (fallback). Ties keep the earliest packing (strict > only).
-        const Pack* best;
-        size_t pool_end;
+        // (fallback). Ties keep the earliest packing (strict > only). With the
+        // reward on, the composite key decides (see plp::select_best).
+        std::vector<const Pack*> whole;
         if (accepted.empty()) {
-            best = &pk.front();
-            pool_end = pk.size();
-        } else {
-            best = accepted.front();
-            pool_end = accepted.size();
+            whole.reserve(pk.size());
+            for (const auto& p : pk) whole.push_back(&p);
         }
-        for (size_t i = 1; i < pool_end; i++) {
-            const Pack* p = accepted.empty() ? &pk[i] : accepted[i];
-            if (p->volume > best->volume || (p->volume == best->volume && p->n > best->n))
-                best = p;
-        }
+        const std::vector<const Pack*>& pool = accepted.empty() ? whole : accepted;
+        const Pack* best = plp::select_best(pool, inst, sw);
         plp::RunResult& res = results[r];
         for (const auto& b : best->placed)
             res.placements.push_back({b.item_type, b.x, b.y, b.z, b.w, b.d, b.h});
@@ -1464,6 +1466,16 @@ std::vector<plp::RunResult> run_device(const plp::Instance& inst, int seed,
         res.fallback = accepted.empty();
         res.n_passes = k;
         res.seed = seed + r;
+        if (sw.on()) {
+            res.stab_on = true;
+            res.m1 = plp::m1_std(best->placed);
+            res.m2 = plp::m2_pct(best->placed, inst.L, inst.W);
+            if (stab_diag) {
+                res.stab_diag = true;
+                for (const auto* p : pool)
+                    res.m1_pool_max = std::max(res.m1_pool_max, plp::m1_std(p->placed));
+            }
+        }
         res.time_s = std::chrono::duration<double>(
                          std::chrono::steady_clock::now() - t0)
                          .count();
@@ -1564,6 +1576,7 @@ void usage(const char* prog) {
                  "[--theta F | --no-theta]\n"
                  "                 [--order volume|input] [--first-fit] "
                  "[--single-pass] [--batch K] [--device K] [--json]\n"
+                 "                 [--stab-w1 F] [--stab-w2 F] [--stab-diag]\n"
                  "       %s --selftest | --rngdump N\n",
                  prog, prog);
 }
@@ -1578,6 +1591,10 @@ int main(int argc, char** argv) {
     bool no_theta = false, first_fit = false, single_pass = false, as_json = false;
     int batch = 0;   // 2a: K independent rows (row k = PyRng(seed + k)); 0 = off
     int device = 0;  // 2b: K device-driven rows (state on device); 0 = off
+    // cp-159 stability reward: percent-of-container-volume units; both zero
+    // (default) keeps selection bit-identical to the frozen D4'.
+    StabilityWeights sw;
+    bool stab_diag = false;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -1603,6 +1620,9 @@ int main(int argc, char** argv) {
         else if (a == "--single-pass") single_pass = true;
         else if (a == "--batch") batch = std::atoi(next(a.c_str()).c_str());
         else if (a == "--device") device = std::atoi(next(a.c_str()).c_str());
+        else if (a == "--stab-w1") sw.w1 = std::strtod(next(a.c_str()).c_str(), nullptr);
+        else if (a == "--stab-w2") sw.w2 = std::strtod(next(a.c_str()).c_str(), nullptr);
+        else if (a == "--stab-diag") stab_diag = true;
         else if (a == "--json") as_json = true;
         else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] != '-') {
@@ -1639,7 +1659,7 @@ int main(int argc, char** argv) {
         CudaBatchBackend be;
         auto results = run_batch(inst, seed, batch, time_s, eps,
                                  no_theta ? nullptr : &theta, order,
-                                 first_fit, single_pass, be);
+                                 first_fit, single_pass, be, sw, stab_diag);
         std::cout << "{\"K\": " << batch << ", \"n_passes\": "
                   << results[0].n_passes << ", \"time_s\": "
                   << py_repr(results[0].time_s) << ", \"rows\": [";
@@ -1666,7 +1686,7 @@ int main(int argc, char** argv) {
         CudaDeviceBackend be;
         auto results = run_device(inst, seed, device, time_s, eps,
                                   no_theta ? nullptr : &theta, order,
-                                  first_fit, single_pass, be);
+                                  first_fit, single_pass, be, sw, stab_diag);
         std::cout << "{\"K\": " << device << ", \"n_passes\": "
                   << results[0].n_passes << ", \"time_s\": "
                   << py_repr(results[0].time_s) << ", \"rows\": [";
@@ -1679,14 +1699,16 @@ int main(int argc, char** argv) {
     }
     CudaBackend be;
     RunResult r = run(inst, seed, time_s, eps, no_theta ? nullptr : &theta,
-                      order, first_fit, single_pass, be);
+                      order, first_fit, single_pass, be, sw, stab_diag);
     if (as_json) {
         std::cout << to_json(r) << "\n";
     } else {
         std::printf("n_boxes=%d volume_cm3=%lld stability_score=%.4f fallback=%s "
-                    "n_passes=%d time_s=%.3f\n",
+                    "n_passes=%d time_s=%.3f",
                     r.n_boxes, (long long)r.volume, r.score,
                     r.fallback ? "true" : "false", r.n_passes, r.time_s);
+        if (r.stab_on) std::printf(" m1=%.4f m2=%.2f", r.m1, r.m2);
+        std::printf("\n");
     }
     return 0;
 }
