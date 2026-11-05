@@ -1793,7 +1793,7 @@ void usage(const char* prog) {
                  "[--theta F | --no-theta]\n"
                  "                 [--order volume|input] [--first-fit] "
                  "[--single-pass] [--batch K] [--device K] [--json]\n"
-                 "                 [--stab-w1 F] [--stab-w2 F] [--stab-diag]\n"
+                 "                 [--stab-w1 F] [--stab-w2 F] [--stab-diag] [--stab-band F]\n"
                  "                 [--lock-s F] [--lock-l F] [--lock-tau F]\n"
                  "       %s --selftest | --rngdump N\n",
                  prog, prog);
@@ -1841,6 +1841,7 @@ int main(int argc, char** argv) {
         else if (a == "--stab-w1") sw.w1 = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--stab-w2") sw.w2 = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--stab-diag") stab_diag = true;
+        else if (a == "--stab-band") sw.band = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--lock-s") sw.ls = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--lock-l") sw.ll = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--lock-tau") sw.tau = std::strtod(next(a.c_str()).c_str(), nullptr);

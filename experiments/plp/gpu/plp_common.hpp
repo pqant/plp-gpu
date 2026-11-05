@@ -412,6 +412,11 @@ struct StabilityWeights {
     double ls = 0.0, ll = 0.0;   // cp-160 interlock guidance (decoder pick)
     double tau = 1.0;            // cp-162 Arm G roulette weight temperature
                                  // (1.0 = frozen v3b 1+score_q behavior)
+    double band = -1.0;          // cp-164 program H: hard metric-eligibility
+                                 // band as a FRACTION of container volume
+                                 // (--stab-band F; volume >= vmax - F*V);
+                                 // -1 = derived (4|w1| + |w2|) percent. Not
+                                 // part of on()/lock_on(); host-only.
     bool on() const { return w1 != 0.0 || w2 != 0.0; }
     bool lock_on() const { return ls != 0.0 || ll != 0.0; }
 };
@@ -524,7 +529,12 @@ const Pack* select_best(const std::vector<const Pack*>& cand, const Instance& in
     long long vmax = best->volume;
     for (const auto* p : cand) vmax = std::max(vmax, p->volume);
     const double V = (double)inst.L * (double)inst.W * (double)inst.H;
-    const double band = (std::fabs(sw.w1) * 4.0 + std::fabs(sw.w2)) * V / 100.0;
+    // cp-164: --stab-band overrides the derived band with a hard fraction of
+    // V (program H lexicographic selection: volume guard first, then metrics
+    // with strong weights inside the band).
+    const double band = (sw.band >= 0.0)
+        ? sw.band * V
+        : (std::fabs(sw.w1) * 4.0 + std::fabs(sw.w2)) * V / 100.0;
     auto key_of = [&](const Pack* p) -> double {
         double key = (double)p->volume;
         if ((double)p->volume >= (double)vmax - band) {
