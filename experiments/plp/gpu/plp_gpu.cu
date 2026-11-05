@@ -66,6 +66,54 @@ __device__ bool check_feasible_one_dev(int x, int y, int z, const DPoint& o,
     return true;
 }
 
+// cp-160 device mirror of plp::interlock_score_q (IDENTICAL int quantization
+// so the device kernel and the host batch path make identical picks):
+// (int)(100*(ls*support + ll*lateral) + 0.5). support = placed boxes whose
+// top face z2 == z with positive xy overlap (M1 supporter definition);
+// lateral = count of the 4 vertical sides in contact (flush wall, or flush
+// box face with positive overlap on the other two axes; M2 side predicate
+// counted 0..4, no early stop). Pure integer tests -- coordinates are ints.
+__device__ inline int interlock_score_q_dev(int x, int y, int z,
+                                            int w, int d, int h,
+                                            int L, int W,
+                                            const DBox* fast, int n_fast,
+                                            double ls, double ll) {
+    const int x1 = x + w, y1 = y + d, z1 = z + h;
+    int support = 0, lateral = 0;
+    for (int i = 0; i < n_fast; i++) {
+        const DBox& b = fast[i];
+        if (b.z2 == z && min(x1, b.x2) - max(x, b.x) > 0
+                      && min(y1, b.y2) - max(y, b.y) > 0)
+            support++;
+    }
+    if (x <= 0) lateral++;
+    if (y <= 0) lateral++;
+    if (x1 >= L) lateral++;
+    if (y1 >= W) lateral++;
+    bool s;
+    s = false;
+    for (int i = 0; i < n_fast && !s; i++) { const DBox& b = fast[i];
+        if (b.x2 == x && min(y1, b.y2) - max(y, b.y) > 0
+                      && min(z1, b.z2) - max(z, b.z) > 0) s = true; }
+    if (s) lateral++;
+    s = false;
+    for (int i = 0; i < n_fast && !s; i++) { const DBox& b = fast[i];
+        if (b.x == x1 && min(y1, b.y2) - max(y, b.y) > 0
+                      && min(z1, b.z2) - max(z, b.z) > 0) s = true; }
+    if (s) lateral++;
+    s = false;
+    for (int i = 0; i < n_fast && !s; i++) { const DBox& b = fast[i];
+        if (b.y2 == y && min(x1, b.x2) - max(x, b.x) > 0
+                      && min(z1, b.z2) - max(z, b.z) > 0) s = true; }
+    if (s) lateral++;
+    s = false;
+    for (int i = 0; i < n_fast && !s; i++) { const DBox& b = fast[i];
+        if (b.y == y1 && min(x1, b.x2) - max(x, b.x) > 0
+                      && min(z1, b.z2) - max(z, b.z) > 0) s = true; }
+    if (s) lateral++;
+    return (int)(100.0 * (ls * (double)support + ll * (double)lateral) + 0.5);
+}
+
 // Grid-stride: one thread per (candidate, orientation) pair, candidate-major
 // x orientation-minor -- the same order as the `feas` list in decode_pass, so
 // bits[t] lands at index t = ci * n_ors + oi exactly like the host backend.
@@ -278,8 +326,10 @@ struct BatchRow {
 // per-row bit-exact verification.
 void decode_pass_batch(const plp::Instance& inst, const std::string& order,
                        bool first_fit, double eps,
-                       std::vector<BatchRow>& rows, CudaBatchBackend& be) {
+                       std::vector<BatchRow>& rows, CudaBatchBackend& be,
+                       const plp::StabilityWeights& sw = {}) {
     int L = inst.L, W = inst.W, H = inst.H;
+    (void)sw;   // cp-160: consumed by the pending roulette port (see pick below)
     std::vector<std::vector<plp::Pt>> orients;
     orients.reserve(inst.items.size());
     for (const auto& it : inst.items) orients.push_back(plp::orientations(it));
@@ -309,6 +359,9 @@ void decode_pass_batch(const plp::Instance& inst, const std::string& order,
             std::array<int, 4> pick;
             if (!(first_fit || eps == 0.0)) {
                 if (row.rng.random() >= 1.0 - eps)
+                    // cp-160: the roulette port for the batch/device paths is
+                    // gated on the host roulette signal (INTERLOCK_BRIEF v2);
+                    // until then this branch stays uniform (frozen).
                     pick = feas[(size_t)row.rng.randrange((int)feas.size())];
                 else
                     pick = feas[0];
@@ -365,7 +418,7 @@ std::vector<plp::RunResult> run_batch(const plp::Instance& inst, int seed,
             row.fast.clear();
             row.cand = {{0, 0, 0}};
         }
-        decode_pass_batch(inst, order, first_fit, eps, rows, be);
+        decode_pass_batch(inst, order, first_fit, eps, rows, be, sw);
         k++;
         for (int r = 0; r < K; r++) {
             long long vol = 0;
@@ -666,6 +719,29 @@ __global__ void dev_rngdump_kernel(const DevRow* __restrict__ drows,
         d_gb[blockIdx.x * 16 + i] = mt_genrand32(mt, &mti) >> (32 - 13);
 }
 
+// cp-160 v2: roulette weight of pair p = ci*n_ors + oi in the frozen
+// candidate-major order -- 0 for infeasible pairs, else 1 + score_q. Same
+// shared inputs as the filter (s_bits/s_cand/ors/fast/s_nfast) and identical
+// integer arithmetic to the host roulette_pick, so the filter's weight total
+// (s_totw) and the weighted select pass agree EXACTLY (both recompute this).
+__device__ inline int dev_pair_weight(int p, int n_pairs, int n_ors,
+                                      const uint8_t* s_bits,
+                                      const uint64_t* s_cand,
+                                      const DPoint* ors,
+                                      const DBox* fast, int n_fast,
+                                      int L, int W, double ls, double ll) {
+    if (p >= n_pairs || !s_bits[p]) return 0;
+    const int ci = p / n_ors;
+    const int oi = p - ci * n_ors;
+    const uint64_t key = s_cand[ci];
+    const DPoint& o = ors[oi];
+    return 1 + interlock_score_q_dev((int)(key & DEV_MASK21),
+                                     (int)((key >> 21) & DEV_MASK21),
+                                     (int)(key >> 42),
+                                     o.x, o.y, o.z, L, W, fast, n_fast,
+                                     ls, ll);
+}
+
 // ---------------------------------------------------------------------------
 // The device-driven decode: grid = K blocks (1 per row), 1024 threads.
 // Turn 7a: the serial phase is block-parallel and the cand lists live in
@@ -713,7 +789,8 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                                      const int* __restrict__ ors_n,
                                      const DPoint* __restrict__ ors_tab,
                                      int n_steps, int L, int W, int H,
-                                     double eps, int first_fit) {
+                                     double eps, int first_fit,
+                                     double lock_s, double lock_l) {
     extern __shared__ unsigned char dyn[];
     uint8_t*  s_bits   = dyn;                          // [0)       24576
     uint64_t* s_cand   = reinterpret_cast<uint64_t*>(dyn + 24576);
@@ -729,6 +806,8 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
     __shared__ int s_cnt, s_fmin;
     __shared__ int s_px, s_py, s_pz, s_poi, s_ox, s_oy, s_oz;  // pick publish
     __shared__ int s_selpick, s_idx, s_selwarp, s_gbase;  // Turn 7b select
+    __shared__ long long s_tgtr;  // cp-160 v2 roulette target (thread 0 only)
+    __shared__ int s_totw;        // cp-160 v2 total weight (thread 0 only)
     __shared__ int s_upd;
     __shared__ uint64_t s_corner[8];
     __shared__ int s_kept[8], s_cout[8];
@@ -737,6 +816,12 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
     const int tid = threadIdx.x;
     const int w = tid >> 5;
     const int lane = tid & 31;
+    // cp-160 v2: the eps-random branch is a roulette over the feasible
+    // pairs with weight 1 + interlock_score_q_dev (INTERLOCK_BRIEF v2).
+    // Block-uniform (kernel args), so guarding the extra filter reductions
+    // and the weighted select on it cannot diverge a warp. lock-off
+    // (ls == ll == 0) executes the frozen path with no extra draw.
+    const bool lock_on = (lock_s != 0.0 || lock_l != 0.0);
     DevRow* row = drows + blockIdx.x;
     DBox* fast = dfast + (size_t)blockIdx.x * n_items;
     // Turn 9: slot head gained `double score` (offset 2*sizeof(int)).
@@ -803,31 +888,43 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
             // double-count after the butterfly); thread 0 combines each
             // chunk's 32 warp partials BEFORE the next chunk overwrites them.
             int tot_cnt = 0, tot_min = 0x7fffffff;   // thread-0 running sum
+            int tot_w = 0;              // cp-160 v2: thread-0 weight running sum
             for (int c = 0; c < 4; c++) {
                 const int i = c * DEV_BLOCK + tid;
-                int ci_cnt = 0, ci_foi = -1;
+                int ci_cnt = 0, ci_foi = -1, ci_w = 0;
                 if (i < n_cand)
                     for (int oi = 0; oi < n_ors; oi++)
                         if (s_bits[i * n_ors + oi]) {
                             if (ci_foi < 0) ci_foi = oi;
                             ci_cnt++;
+                            if (lock_on)
+                                ci_w += dev_pair_weight(
+                                    i * n_ors + oi, n_pairs, n_ors, s_bits,
+                                    s_cand, ors, fast, s_nfast, L, W,
+                                    lock_s, lock_l);
                         }
                 int tcnt = ci_cnt;
                 int tmin = (ci_cnt > 0) ? ((i << 3) | ci_foi) : 0x7fffffff;
+                int tw = ci_w;
                 for (int o = 16; o; o >>= 1) {   // classic butterfly: lane 0
                     tcnt += __shfl_down_sync(0xffffffffu, tcnt, o);   // = total
                     const int u = __shfl_down_sync(0xffffffffu, tmin, o);
                     if (u < tmin) tmin = u;
+                    if (lock_on) tw += __shfl_down_sync(0xffffffffu, tw, o);
                 }
                 if (lane == 0) {
                     s_wcnt[w] = tcnt;
                     s_wmin[w] = tmin;
+                    // filter scratch (select pass reuses s_wsum later, the
+                    // phases are separated by syncs): per-warp weight total
+                    if (lock_on) s_wsum[w] = tw;
                 }
                 __syncthreads();
                 if (tid == 0) {
                     for (int x = 0; x < 32; x++) {
                         tot_cnt += s_wcnt[x];
                         if (s_wmin[x] < tot_min) tot_min = s_wmin[x];
+                        if (lock_on) tot_w += s_wsum[x];
                     }
                 }
                 // barrier: thread 0 must finish reading this chunk's
@@ -839,6 +936,7 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
             if (tid == 0) {
                 s_cnt = tot_cnt;
                 s_fmin = tot_min;
+                s_totw = tot_w;   // >= s_cnt when lock_on (every weight >= 1)
             }
             __syncthreads();
         }
@@ -855,19 +953,41 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
             s_py = (int)((fkey >> 21) & DEV_MASK21);
             s_pz = (int)(fkey >> 42);
             s_poi = s_fmin & 7;
+            // cp-160: v1 argmax here was REJECTED by measurement (always-best
+            // picks homogenize the passes, poolmax 2.03->1.94 on BR1_050); the
+            // (1-eps) feas[0] anchor stays frozen. v2 guidance lives in the
+            // eps-random branch below as a roulette (INTERLOCK_BRIEF v2).
             s_selpick = 0;
             if (!(first_fit || eps == 0.0)) {
                 if (mt_random(s_mt, &s_mti) >= 1.0 - eps) {
-                    const int idx = mt_randrange(s_mt, &s_mti, s_cnt);
-                    if (idx > 0) {
-                        s_idx = idx;
-                        s_selpick = 1;
+                    if (lock_on) {
+                        // v2 roulette mirror of the host roulette_pick: ONE
+                        // mt_random (same 2-word cost as the host random(),
+                        // so lock-on host/device streams stay identical),
+                        // tgt = (long long)(u * total); the weighted select
+                        // publishes the first pair whose running weight sum
+                        // EXCEEDS tgt. All-zero scores (bottom layer) => all
+                        // weights 1 => today's uniform distribution.
+                        const double u = mt_random(s_mt, &s_mti);
+                        long long tgt = (long long)(u * (double)s_totw);
+                        // u-rounding edge (u*total rounds to total): clamp
+                        // mirrors the host, target then lands in the LAST
+                        // feasible pair instead of falling through.
+                        if (tgt >= (long long)s_totw) tgt = (long long)s_totw - 1;
+                        s_tgtr = tgt;
+                        s_selpick = 2;
+                    } else {
+                        const int idx = mt_randrange(s_mt, &s_mti, s_cnt);
+                        if (idx > 0) {
+                            s_idx = idx;
+                            s_selpick = 1;
+                        }
                     }
                 }
             }
         }
         __syncthreads();           // publish s_selpick/s_idx/s_px..s_poi
-        if (s_selpick) {
+        if (s_selpick == 1) {
             // Turn 7b: select the s_idx-th (0-based) set bit of s_bits --
             // exactly the host's feas[idx] (pair index p = ci*n_ors + oi).
             // Hierarchy == pair order: group j = the contiguous block of
@@ -948,6 +1068,98 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                     if (lane >= d) pre += u;
                 }
                 if (b && pre - b == oin) {   // the s_idx-th bit
+                    const int ci = p / n_ors;
+                    const int oi = p - ci * n_ors;
+                    const uint64_t key = s_cand[ci];
+                    s_px = (int)(key & DEV_MASK21);
+                    s_py = (int)((key >> 21) & DEV_MASK21);
+                    s_pz = (int)(key >> 42);
+                    s_poi = oi;
+                }
+            }
+            __syncthreads();           // final s_px..s_poi visible
+        }
+        if (s_selpick == 2) {
+            // cp-160 v2: weighted (roulette) select -- the Turn 7b hierarchy
+            // (group j = pairs [1024j, 1024j+1024) -> warp -> lane) with the
+            // per-pair WEIGHT dev_pair_weight in place of the popcount, and
+            // the winner = the first pair whose running weight sum exceeds
+            // s_tgtr (host: first pair after tgt -= w_i turns tgt < 0).
+            // Weights are recomputed with the EXACT arithmetic the filter
+            // used, so group sums reproduce s_totw. s_gbase here carries the
+            // weight base (not the index base); both < s_totw < 2^31.
+            const int nJ = (n_pairs + 1023) >> 10;
+            // L1: s_wsum[j] = group j weight total (warp butterfly ->
+            // thread-0 combine; the barrier keeps the next group's s_wcnt
+            // write off this group's read).
+            for (int j = 0; j < nJ; j++) {
+                int t = dev_pair_weight(tid + 1024 * j, n_pairs, n_ors,
+                                        s_bits, s_cand, ors, fast, s_nfast,
+                                        L, W, lock_s, lock_l);
+                for (int o = 16; o; o >>= 1)
+                    t += __shfl_down_sync(0xffffffffu, t, o);
+                if (lane == 0) s_wcnt[w] = t;
+                __syncthreads();
+                if (tid == 0) {
+                    int gt = 0;
+                    for (int x = 0; x < 32; x++) gt += s_wcnt[x];
+                    s_wsum[j] = gt;
+                }
+                __syncthreads();   // s_wsum[j] visible; s_wcnt free for j+1
+            }
+            if (tid == 0) {
+                long long base = 0;
+                s_gbase = 0;
+                s_selwarp = 0;
+                for (int j = 0; j < nJ; j++) {
+                    if (s_tgtr >= base && s_tgtr < base + (long long)s_wsum[j]) {
+                        s_gbase = (int)base;
+                        s_selwarp = j << 5;
+                        break;
+                    }
+                    base += s_wsum[j];
+                }
+            }
+            __syncthreads();           // s_gbase / s_selwarp (G) visible
+            const int G = s_selwarp >> 5;
+            {
+                int t = dev_pair_weight(G * 1024 + tid, n_pairs, n_ors,
+                                        s_bits, s_cand, ors, fast, s_nfast,
+                                        L, W, lock_s, lock_l);
+                for (int o = 16; o; o >>= 1)
+                    t += __shfl_down_sync(0xffffffffu, t, o);
+                if (lane == 0) s_wcnt[w] = t;
+            }
+            __syncthreads();
+            if (w == 0) {
+                const long long x = s_wcnt[lane];
+                long long inc = x;
+                for (int o = 1; o < 32; o <<= 1) {
+                    const long long u = __shfl_up_sync(0xffffffffu, inc, o);
+                    if (lane >= o) inc += u;
+                }
+                s_wbase[lane] = (int)(inc - x);   // warp-exclusive weight base
+                const long long base = inc - x;
+                if (s_tgtr - s_gbase >= base && s_tgtr - s_gbase < base + x)
+                    s_selwarp = (G << 5) | (int)lane;
+            }
+            __syncthreads();           // s_selwarp=(G<<5)|W / s_wbase visible
+            const int Wt = s_selwarp & 0x1f;
+            if (w == Wt) {
+                const int p = G * 1024 + tid;
+                const int wgt = dev_pair_weight(p, n_pairs, n_ors, s_bits,
+                                                s_cand, ors, fast, s_nfast,
+                                                L, W, lock_s, lock_l);
+                const long long trel =
+                    s_tgtr - (long long)s_gbase - (long long)s_wbase[w];
+                long long pre = wgt;   // inclusive lane scan of weights
+                for (int d = 1; d < 32; d <<= 1) {
+                    const long long u = __shfl_up_sync(0xffffffffu, pre, d);
+                    if (lane >= d) pre += u;
+                }
+                // weight interval [pre-wgt, pre) is [0, group total)-partition
+                // by the feasible lanes: exactly one holds trel (wgt >= 1).
+                if (wgt > 0 && pre - wgt <= trel && trel < pre) {
                     const int ci = p / n_ors;
                     const int oi = p - ci * n_ors;
                     const uint64_t key = s_cand[ci];
@@ -1239,6 +1451,7 @@ struct CudaDeviceBackend {
     int L = 0, W = 0, H = 0;
     double eps = 0.0;
     int first_fit = 0;
+    double lock_s = 0.0, lock_l = 0.0;   // cp-160 interlock guidance
 
     static void check(const char* what, cudaError_t e) {
         if (e == cudaSuccess) return;
@@ -1259,11 +1472,14 @@ struct CudaDeviceBackend {
     }
 
     void init(const plp::Instance& inst, int seed, int k, double eps_,
-              bool ff, const std::string& order) {
+              bool ff, const std::string& order,
+              double lock_s_ = 0.0, double lock_l_ = 0.0) {
         K = k;
         L = inst.L; W = inst.W; H = inst.H;
         eps = eps_;
         first_fit = ff ? 1 : 0;
+        lock_s = lock_s_;
+        lock_l = lock_l_;
         n_types = (int)inst.items.size();
         if (L > 0x1FFFFF || W > 0x1FFFFF || H > 0x1FFFFF) {
             std::fprintf(stderr,
@@ -1345,7 +1561,7 @@ struct CudaDeviceBackend {
         decode_device_kernel<<<K, DEV_BLOCK, DEV_SHARED_BYTES>>>(
             d_rows, d_fast, d_slots, n_items, slot_stride, d_step_ti,
             d_ors_off, d_ors_n,
-            d_ors, n_items, L, W, H, eps, first_fit);
+            d_ors, n_items, L, W, H, eps, first_fit, lock_s, lock_l);
         check("dev kernel", cudaGetLastError());
         stability_kernel<<<K, DEV_BLOCK>>>(d_slots, n_items, H, slot_stride);
         check("dev stability", cudaGetLastError());
@@ -1403,7 +1619,7 @@ std::vector<plp::RunResult> run_device(const plp::Instance& inst, int seed,
                                        CudaDeviceBackend& be,
                                        const plp::StabilityWeights& sw,
                                        bool stab_diag) {
-    be.init(inst, seed, K, eps, first_fit, order);
+    be.init(inst, seed, K, eps, first_fit, order, sw.ls, sw.ll);
     auto t0 = std::chrono::steady_clock::now();
     struct Pack {
         long long volume;
@@ -1577,6 +1793,7 @@ void usage(const char* prog) {
                  "                 [--order volume|input] [--first-fit] "
                  "[--single-pass] [--batch K] [--device K] [--json]\n"
                  "                 [--stab-w1 F] [--stab-w2 F] [--stab-diag]\n"
+                 "                 [--lock-s F] [--lock-l F]\n"
                  "       %s --selftest | --rngdump N\n",
                  prog, prog);
 }
@@ -1623,6 +1840,8 @@ int main(int argc, char** argv) {
         else if (a == "--stab-w1") sw.w1 = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--stab-w2") sw.w2 = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--stab-diag") stab_diag = true;
+        else if (a == "--lock-s") sw.ls = std::strtod(next(a.c_str()).c_str(), nullptr);
+        else if (a == "--lock-l") sw.ll = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--json") as_json = true;
         else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] != '-') {

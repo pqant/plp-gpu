@@ -408,8 +408,10 @@ inline double stability_score(const std::vector<PlacedBox>& placed) {
 // ---------------------------------------------------------------------------
 
 struct StabilityWeights {
-    double w1 = 0.0, w2 = 0.0;
+    double w1 = 0.0, w2 = 0.0;   // cp-159 selection reward (best-packing key)
+    double ls = 0.0, ll = 0.0;   // cp-160 interlock guidance (decoder pick)
     bool on() const { return w1 != 0.0 || w2 != 0.0; }
+    bool lock_on() const { return ls != 0.0 || ll != 0.0; }
 };
 
 // M1 (Bischoff & Ratcliff 1995, standard variant; higher better): average
@@ -542,9 +544,84 @@ const Pack* select_best(const std::vector<const Pack*>& cand, const Instance& in
 // D1/D3: one decode pass. eps = 0 (or first_fit) -> lexicographically first
 // feasible candidate (deterministic parity regime); eps > 0 -> eps-greedy with
 // the shared PyRng (state persists across passes, as in solver.run).
+// cp-160 search-side interlocking (INTERLOCK_BRIEF.md). Score of a candidate
+// placement against the current fast list, 1:1 with the published metrics
+// above: support = distinct boxes whose top face z2 == z with positive xy
+// overlap (M1 supporter); lateral = count of the 4 vertical sides in contact
+// -- flush wall, or flush box face with positive overlap on the other two
+// axes (M2 side predicate, but counted 0..4 without the early stop at 3).
+// Quantized to 1/100 units so the host and device kernels compare identical
+// integers (weights are user input; device float path must agree bit-exactly).
+inline int interlock_score_q(int x, int y, int z, int w, int d, int h,
+                             int L, int W, const std::vector<FastBox>& fast,
+                             const StabilityWeights& sw) {
+    const int x1 = x + w, y1 = y + d, z1 = z + h;
+    int support = 0, lateral = 0;
+    for (const auto& b : fast)
+        if (b.z2 == z && std::min(x1, b.x2) - std::max(x, b.x) > 0
+                     && std::min(y1, b.y2) - std::max(y, b.y) > 0)
+            support++;
+    if (x <= 0) lateral++;
+    if (y <= 0) lateral++;
+    if (x1 >= L) lateral++;
+    if (y1 >= W) lateral++;
+    auto hit = [&](bool x_axis, bool minus_side) {
+        for (const auto& b : fast) {
+            if (x_axis ? (minus_side ? b.x2 == x : b.x == x1)
+                       : (minus_side ? b.y2 == y : b.y == y1)) {
+                int ta = x_axis ? y : x, tb = x_axis ? y1 : x1;
+                int ba = x_axis ? b.y : b.x, bb = x_axis ? b.y2 : b.x2;
+                if (std::min(tb, bb) - std::max(ta, ba) > 0 &&
+                    std::min(z1, b.z2) - std::max(z, b.z) > 0)
+                    return true;
+            }
+        }
+        return false;
+    };
+    if (hit(true, true)) lateral++;
+    if (hit(true, false)) lateral++;
+    if (hit(false, true)) lateral++;
+    if (hit(false, false)) lateral++;
+    return (int)(100.0 * (sw.ls * support + sw.ll * lateral) + 0.5);
+}
+
+// cp-160 v2 (after the cp-160 argmax probe collapsed pool diversity --
+// always-best picks homogenize the passes and pool-max DROPPED 2.03->1.94
+// on BR1_050): guidance lives ONLY in the eps-random branch. The frozen
+// (1-eps) feas[0] anchor is untouched, so compactness and cross-pass
+// diversity survive; the exploration branch stops being uniform-random and
+// becomes score-biased. Weight of a pair = 1 + score_q (score 0 => weight
+// 1 => the old uniform distribution); draw u = rng.random() and pick the
+// first pair whose running weight sum exceeds floor(u * total).
+inline std::array<int, 4> roulette_pick(
+        const std::vector<std::array<int, 4>>& feas, const std::vector<Pt>& ors,
+        int L, int W, const std::vector<FastBox>& fast,
+        const StabilityWeights& sw, PyRng& rng) {
+    const size_t n = feas.size();
+    long long total = 0;
+    for (size_t i = 0; i < n; i++) {
+        const auto& f = feas[i];
+        total += 1 + interlock_score_q(f[0], f[1], f[2],
+                                       ors[f[3]][0], ors[f[3]][1],
+                                       ors[f[3]][2], L, W, fast, sw);
+    }
+    long long tgt = (long long)(rng.random() * (double)total);
+    if (tgt >= total) tgt = total - 1;   // u-rounding edge: mirror the device
+                                         // clamp (target = last feasible pair)
+    for (size_t i = 0; i < n; i++) {
+        const auto& f = feas[i];
+        tgt -= 1 + interlock_score_q(f[0], f[1], f[2],
+                                     ors[f[3]][0], ors[f[3]][1],
+                                     ors[f[3]][2], L, W, fast, sw);
+        if (tgt < 0) return feas[i];
+    }
+    return feas.back();   // unreachable: weights >= 1
+}
+
 inline std::vector<PlacedBox> decode_pass(const Instance& inst, const std::string& order,
                                           bool first_fit, double eps, PyRng& rng,
-                                          FeasibilityBackend& be) {
+                                          FeasibilityBackend& be,
+                                          const StabilityWeights& sw = {}) {
     int L = inst.L, W = inst.W, H = inst.H;
     std::vector<std::vector<Pt>> orients;
     orients.reserve(inst.items.size());
@@ -568,7 +645,9 @@ inline std::vector<PlacedBox> decode_pass(const Instance& inst, const std::strin
         std::array<int, 4> pick;
         if (!(first_fit || eps == 0.0)) {
             if (rng.random() >= 1.0 - eps)
-                pick = feas[(size_t)rng.randrange((int)feas.size())];
+                pick = sw.lock_on()
+                    ? roulette_pick(feas, ors, L, W, fast, sw, rng)
+                    : feas[(size_t)rng.randrange((int)feas.size())];
             else
                 pick = feas[0];
         } else {
@@ -629,7 +708,7 @@ inline RunResult run(const Instance& inst, int seed, double time_limit_s, double
     std::vector<Pack> packings;
     int k = 0;
     for (;;) {
-        auto placed = decode_pass(inst, order, first_fit, eps, rng, be);
+        auto placed = decode_pass(inst, order, first_fit, eps, rng, be, sw);
         k++;
         long long vol = 0;
         for (const auto& b : placed) vol += 1LL * b.w * b.d * b.h;
