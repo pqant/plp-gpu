@@ -722,8 +722,9 @@ __global__ void dev_rngdump_kernel(const DevRow* __restrict__ drows,
 // cp-160 v2: roulette weight of pair p = ci*n_ors + oi in the frozen
 // candidate-major order -- 0 for infeasible pairs, else 1 + score_q. Same
 // shared inputs as the filter (s_bits/s_cand/ors/fast/s_nfast) and identical
-// integer arithmetic to the host roulette_pick, so the filter's weight total
-// (s_totw) and the weighted select pass agree EXACTLY (both recompute this).
+// integer arithmetic to the host roulette_pick. Only the weighted (roulette)
+// select pass calls it -- the per-pair weight is NOT accumulated in the
+// per-step filter (cp-161 pilot: that cost -63% n_passes at 300 s).
 __device__ inline int dev_pair_weight(int p, int n_pairs, int n_ors,
                                       const uint8_t* s_bits,
                                       const uint64_t* s_cand,
@@ -807,7 +808,6 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
     __shared__ int s_px, s_py, s_pz, s_poi, s_ox, s_oy, s_oz;  // pick publish
     __shared__ int s_selpick, s_idx, s_selwarp, s_gbase;  // Turn 7b select
     __shared__ long long s_tgtr;  // cp-160 v2 roulette target (thread 0 only)
-    __shared__ int s_totw;        // cp-160 v2 total weight (thread 0 only)
     __shared__ int s_upd;
     __shared__ uint64_t s_corner[8];
     __shared__ int s_kept[8], s_cout[8];
@@ -888,43 +888,31 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
             // double-count after the butterfly); thread 0 combines each
             // chunk's 32 warp partials BEFORE the next chunk overwrites them.
             int tot_cnt = 0, tot_min = 0x7fffffff;   // thread-0 running sum
-            int tot_w = 0;              // cp-160 v2: thread-0 weight running sum
             for (int c = 0; c < 4; c++) {
                 const int i = c * DEV_BLOCK + tid;
-                int ci_cnt = 0, ci_foi = -1, ci_w = 0;
+                int ci_cnt = 0, ci_foi = -1;
                 if (i < n_cand)
                     for (int oi = 0; oi < n_ors; oi++)
                         if (s_bits[i * n_ors + oi]) {
                             if (ci_foi < 0) ci_foi = oi;
                             ci_cnt++;
-                            if (lock_on)
-                                ci_w += dev_pair_weight(
-                                    i * n_ors + oi, n_pairs, n_ors, s_bits,
-                                    s_cand, ors, fast, s_nfast, L, W,
-                                    lock_s, lock_l);
                         }
                 int tcnt = ci_cnt;
                 int tmin = (ci_cnt > 0) ? ((i << 3) | ci_foi) : 0x7fffffff;
-                int tw = ci_w;
                 for (int o = 16; o; o >>= 1) {   // classic butterfly: lane 0
                     tcnt += __shfl_down_sync(0xffffffffu, tcnt, o);   // = total
                     const int u = __shfl_down_sync(0xffffffffu, tmin, o);
                     if (u < tmin) tmin = u;
-                    if (lock_on) tw += __shfl_down_sync(0xffffffffu, tw, o);
                 }
                 if (lane == 0) {
                     s_wcnt[w] = tcnt;
                     s_wmin[w] = tmin;
-                    // filter scratch (select pass reuses s_wsum later, the
-                    // phases are separated by syncs): per-warp weight total
-                    if (lock_on) s_wsum[w] = tw;
                 }
                 __syncthreads();
                 if (tid == 0) {
                     for (int x = 0; x < 32; x++) {
                         tot_cnt += s_wcnt[x];
                         if (s_wmin[x] < tot_min) tot_min = s_wmin[x];
-                        if (lock_on) tot_w += s_wsum[x];
                     }
                 }
                 // barrier: thread 0 must finish reading this chunk's
@@ -936,7 +924,6 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
             if (tid == 0) {
                 s_cnt = tot_cnt;
                 s_fmin = tot_min;
-                s_totw = tot_w;   // >= s_cnt when lock_on (every weight >= 1)
             }
             __syncthreads();
         }
@@ -961,20 +948,14 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
             if (!(first_fit || eps == 0.0)) {
                 if (mt_random(s_mt, &s_mti) >= 1.0 - eps) {
                     if (lock_on) {
-                        // v2 roulette mirror of the host roulette_pick: ONE
-                        // mt_random (same 2-word cost as the host random(),
-                        // so lock-on host/device streams stay identical),
-                        // tgt = (long long)(u * total); the weighted select
-                        // publishes the first pair whose running weight sum
-                        // EXCEEDS tgt. All-zero scores (bottom layer) => all
-                        // weights 1 => today's uniform distribution.
-                        const double u = mt_random(s_mt, &s_mti);
-                        long long tgt = (long long)(u * (double)s_totw);
-                        // u-rounding edge (u*total rounds to total): clamp
-                        // mirrors the host, target then lands in the LAST
-                        // feasible pair instead of falling through.
-                        if (tgt >= (long long)s_totw) tgt = (long long)s_totw - 1;
-                        s_tgtr = tgt;
+                        // v2 roulette: the weight total is NOT known here --
+                        // the filter stays frozen (cp-161 pilot: per-pair
+                        // weight accumulation in the filter butterfly cost
+                        // -63% n_passes at 300 s). Only mark the branch; the
+                        // weighted select draws u = mt_random AFTER its L1
+                        // group weight totals (still exactly one draw, same
+                        // word count as the host random(), so lock-on
+                        // host/device streams stay identical).
                         s_selpick = 2;
                     } else {
                         const int idx = mt_randrange(s_mt, &s_mti, s_cnt);
@@ -1085,9 +1066,10 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
             // per-pair WEIGHT dev_pair_weight in place of the popcount, and
             // the winner = the first pair whose running weight sum exceeds
             // s_tgtr (host: first pair after tgt -= w_i turns tgt < 0).
-            // Weights are recomputed with the EXACT arithmetic the filter
-            // used, so group sums reproduce s_totw. s_gbase here carries the
-            // weight base (not the index base); both < s_totw < 2^31.
+            // Weights are recomputed from (s_bits/s_cand/ors/fast) with the
+            // EXACT host roulette_pick arithmetic. The u draw happens once
+            // the group totals (== weight total) are known, s_gbase carries
+            // the weight base (not the index base); total < 2^31.
             const int nJ = (n_pairs + 1023) >> 10;
             // L1: s_wsum[j] = group j weight total (warp butterfly ->
             // thread-0 combine; the barrier keeps the next group's s_wcnt
@@ -1108,6 +1090,15 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                 __syncthreads();   // s_wsum[j] visible; s_wcnt free for j+1
             }
             if (tid == 0) {
+                // u drawn once the weight total is known. Stream order:
+                // mt_random [eps decision] then mt_random [u] -- word-for-word
+                // the host roulette_pick (eps branch: random(), random()).
+                long long tot = 0;
+                for (int j = 0; j < nJ; j++) tot += s_wsum[j];
+                const double u = mt_random(s_mt, &s_mti);
+                long long tgt = (long long)(u * (double)tot);
+                if (tgt >= tot) tgt = tot - 1;   // u-rounding edge (host mirror)
+                s_tgtr = tgt;
                 long long base = 0;
                 s_gbase = 0;
                 s_selwarp = 0;
