@@ -72,7 +72,7 @@ void usage(const char* prog) {
                  "                 [--order volume|input] [--first-fit] "
                  "[--single-pass] [--json]\n"
                  "                 [--stab-w1 F] [--stab-w2 F] [--stab-diag]\n"
-                 "                 [--lock-s F] [--lock-l F]\n"
+                 "                 [--lock-s F] [--lock-l F] [--lock-tau F]\n"
                  "       %s --selftest\n",
                  prog, prog);
 }
@@ -112,6 +112,7 @@ int main(int argc, char** argv) {
         else if (a == "--stab-diag") stab_diag = true;
         else if (a == "--lock-s") sw.ls = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--lock-l") sw.ll = std::strtod(next(a.c_str()).c_str(), nullptr);
+        else if (a == "--lock-tau") sw.tau = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--json") as_json = true;
         else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] != '-') {

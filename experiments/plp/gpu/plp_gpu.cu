@@ -720,7 +720,8 @@ __global__ void dev_rngdump_kernel(const DevRow* __restrict__ drows,
 }
 
 // cp-160 v2: roulette weight of pair p = ci*n_ors + oi in the frozen
-// candidate-major order -- 0 for infeasible pairs, else 1 + score_q. Same
+// candidate-major order -- 0 for infeasible pairs, else 1 + round(tau*score_q)
+// (cp-162 Arm G; tau=1.0 reproduces the frozen v3b 1 + score_q exactly). Same
 // shared inputs as the filter (s_bits/s_cand/ors/fast/s_nfast) and identical
 // integer arithmetic to the host roulette_pick. Only the weighted (roulette)
 // select pass calls it -- the per-pair weight is NOT accumulated in the
@@ -730,17 +731,21 @@ __device__ inline int dev_pair_weight(int p, int n_pairs, int n_ors,
                                       const uint64_t* s_cand,
                                       const DPoint* ors,
                                       const DBox* fast, int n_fast,
-                                      int L, int W, double ls, double ll) {
+                                      int L, int W, double ls, double ll,
+                                      double tau) {
     if (p >= n_pairs || !s_bits[p]) return 0;
     const int ci = p / n_ors;
     const int oi = p - ci * n_ors;
     const uint64_t key = s_cand[ci];
     const DPoint& o = ors[oi];
-    return 1 + interlock_score_q_dev((int)(key & DEV_MASK21),
-                                     (int)((key >> 21) & DEV_MASK21),
-                                     (int)(key >> 42),
-                                     o.x, o.y, o.z, L, W, fast, n_fast,
-                                     ls, ll);
+    // cp-162 Arm G: IDENTICAL expression to host roulette_weight_q
+    // (tau = 1.0 truncates back to exactly 1 + score_q, v3b parity).
+    const int sq = interlock_score_q_dev((int)(key & DEV_MASK21),
+                                         (int)((key >> 21) & DEV_MASK21),
+                                         (int)(key >> 42),
+                                         o.x, o.y, o.z, L, W, fast, n_fast,
+                                         ls, ll);
+    return 1 + (int)(tau * (double)sq + 0.5);
 }
 
 // ---------------------------------------------------------------------------
@@ -791,7 +796,8 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                                      const DPoint* __restrict__ ors_tab,
                                      int n_steps, int L, int W, int H,
                                      double eps, int first_fit,
-                                     double lock_s, double lock_l) {
+                                     double lock_s, double lock_l,
+                                     double lock_tau) {
     extern __shared__ unsigned char dyn[];
     uint8_t*  s_bits   = dyn;                          // [0)       24576
     uint64_t* s_cand   = reinterpret_cast<uint64_t*>(dyn + 24576);
@@ -1077,7 +1083,7 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
             for (int j = 0; j < nJ; j++) {
                 int t = dev_pair_weight(tid + 1024 * j, n_pairs, n_ors,
                                         s_bits, s_cand, ors, fast, s_nfast,
-                                        L, W, lock_s, lock_l);
+                                        L, W, lock_s, lock_l, lock_tau);
                 for (int o = 16; o; o >>= 1)
                     t += __shfl_down_sync(0xffffffffu, t, o);
                 if (lane == 0) s_wcnt[w] = t;
@@ -1116,7 +1122,7 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
             {
                 int t = dev_pair_weight(G * 1024 + tid, n_pairs, n_ors,
                                         s_bits, s_cand, ors, fast, s_nfast,
-                                        L, W, lock_s, lock_l);
+                                        L, W, lock_s, lock_l, lock_tau);
                 for (int o = 16; o; o >>= 1)
                     t += __shfl_down_sync(0xffffffffu, t, o);
                 if (lane == 0) s_wcnt[w] = t;
@@ -1140,7 +1146,7 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                 const int p = G * 1024 + tid;
                 const int wgt = dev_pair_weight(p, n_pairs, n_ors, s_bits,
                                                 s_cand, ors, fast, s_nfast,
-                                                L, W, lock_s, lock_l);
+                                                L, W, lock_s, lock_l, lock_tau);
                 const long long trel =
                     s_tgtr - (long long)s_gbase - (long long)s_wbase[w];
                 long long pre = wgt;   // inclusive lane scan of weights
@@ -1443,6 +1449,7 @@ struct CudaDeviceBackend {
     double eps = 0.0;
     int first_fit = 0;
     double lock_s = 0.0, lock_l = 0.0;   // cp-160 interlock guidance
+    double lock_tau = 1.0;               // cp-162 Arm G weight temperature
 
     static void check(const char* what, cudaError_t e) {
         if (e == cudaSuccess) return;
@@ -1464,13 +1471,15 @@ struct CudaDeviceBackend {
 
     void init(const plp::Instance& inst, int seed, int k, double eps_,
               bool ff, const std::string& order,
-              double lock_s_ = 0.0, double lock_l_ = 0.0) {
+              double lock_s_ = 0.0, double lock_l_ = 0.0,
+              double lock_tau_ = 1.0) {
         K = k;
         L = inst.L; W = inst.W; H = inst.H;
         eps = eps_;
         first_fit = ff ? 1 : 0;
         lock_s = lock_s_;
         lock_l = lock_l_;
+        lock_tau = lock_tau_;
         n_types = (int)inst.items.size();
         if (L > 0x1FFFFF || W > 0x1FFFFF || H > 0x1FFFFF) {
             std::fprintf(stderr,
@@ -1552,7 +1561,8 @@ struct CudaDeviceBackend {
         decode_device_kernel<<<K, DEV_BLOCK, DEV_SHARED_BYTES>>>(
             d_rows, d_fast, d_slots, n_items, slot_stride, d_step_ti,
             d_ors_off, d_ors_n,
-            d_ors, n_items, L, W, H, eps, first_fit, lock_s, lock_l);
+            d_ors, n_items, L, W, H, eps, first_fit, lock_s, lock_l,
+            lock_tau);
         check("dev kernel", cudaGetLastError());
         stability_kernel<<<K, DEV_BLOCK>>>(d_slots, n_items, H, slot_stride);
         check("dev stability", cudaGetLastError());
@@ -1610,7 +1620,7 @@ std::vector<plp::RunResult> run_device(const plp::Instance& inst, int seed,
                                        CudaDeviceBackend& be,
                                        const plp::StabilityWeights& sw,
                                        bool stab_diag) {
-    be.init(inst, seed, K, eps, first_fit, order, sw.ls, sw.ll);
+    be.init(inst, seed, K, eps, first_fit, order, sw.ls, sw.ll, sw.tau);
     auto t0 = std::chrono::steady_clock::now();
     struct Pack {
         long long volume;
@@ -1784,7 +1794,7 @@ void usage(const char* prog) {
                  "                 [--order volume|input] [--first-fit] "
                  "[--single-pass] [--batch K] [--device K] [--json]\n"
                  "                 [--stab-w1 F] [--stab-w2 F] [--stab-diag]\n"
-                 "                 [--lock-s F] [--lock-l F]\n"
+                 "                 [--lock-s F] [--lock-l F] [--lock-tau F]\n"
                  "       %s --selftest | --rngdump N\n",
                  prog, prog);
 }
@@ -1833,6 +1843,7 @@ int main(int argc, char** argv) {
         else if (a == "--stab-diag") stab_diag = true;
         else if (a == "--lock-s") sw.ls = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--lock-l") sw.ll = std::strtod(next(a.c_str()).c_str(), nullptr);
+        else if (a == "--lock-tau") sw.tau = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--json") as_json = true;
         else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] != '-') {

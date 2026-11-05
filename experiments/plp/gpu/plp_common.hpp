@@ -410,6 +410,8 @@ inline double stability_score(const std::vector<PlacedBox>& placed) {
 struct StabilityWeights {
     double w1 = 0.0, w2 = 0.0;   // cp-159 selection reward (best-packing key)
     double ls = 0.0, ll = 0.0;   // cp-160 interlock guidance (decoder pick)
+    double tau = 1.0;            // cp-162 Arm G roulette weight temperature
+                                 // (1.0 = frozen v3b 1+score_q behavior)
     bool on() const { return w1 != 0.0 || w2 != 0.0; }
     bool lock_on() const { return ls != 0.0 || ll != 0.0; }
 };
@@ -593,6 +595,14 @@ inline int interlock_score_q(int x, int y, int z, int w, int d, int h,
 // becomes score-biased. Weight of a pair = 1 + score_q (score 0 => weight
 // 1 => the old uniform distribution); draw u = rng.random() and pick the
 // first pair whose running weight sum exceeds floor(u * total).
+// cp-162 Arm G (FSR_ADVANTAGE_BRIEF.md): weight = 1 + round(tau * score_q).
+// The expression is IDENTICAL in host and device (double mult + truncation);
+// tau = 1.0 truncates back to exactly 1 + score_q, so the v3b outputs stay
+// byte-identical at the default.
+inline int roulette_weight_q(int score_q, double tau) {
+    return 1 + (int)(tau * (double)score_q + 0.5);
+}
+
 inline std::array<int, 4> roulette_pick(
         const std::vector<std::array<int, 4>>& feas, const std::vector<Pt>& ors,
         int L, int W, const std::vector<FastBox>& fast,
@@ -601,18 +611,18 @@ inline std::array<int, 4> roulette_pick(
     long long total = 0;
     for (size_t i = 0; i < n; i++) {
         const auto& f = feas[i];
-        total += 1 + interlock_score_q(f[0], f[1], f[2],
+        total += roulette_weight_q(interlock_score_q(f[0], f[1], f[2],
                                        ors[f[3]][0], ors[f[3]][1],
-                                       ors[f[3]][2], L, W, fast, sw);
+                                       ors[f[3]][2], L, W, fast, sw), sw.tau);
     }
     long long tgt = (long long)(rng.random() * (double)total);
     if (tgt >= total) tgt = total - 1;   // u-rounding edge: mirror the device
                                          // clamp (target = last feasible pair)
     for (size_t i = 0; i < n; i++) {
         const auto& f = feas[i];
-        tgt -= 1 + interlock_score_q(f[0], f[1], f[2],
+        tgt -= roulette_weight_q(interlock_score_q(f[0], f[1], f[2],
                                      ors[f[3]][0], ors[f[3]][1],
-                                     ors[f[3]][2], L, W, fast, sw);
+                                     ors[f[3]][2], L, W, fast, sw), sw.tau);
         if (tgt < 0) return feas[i];
     }
     return feas.back();   // unreachable: weights >= 1

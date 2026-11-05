@@ -11,13 +11,17 @@
 # LOCK_S=2 LOCK_L=1 only after a fill-guard failure.
 set -u
 BASE="$HOME/$WORKSPACE/plp-full"
-BIN="$BASE/gpu_v3/plp_gpu_cuda_v3"
-MD5_EXPECT="$(cat "$BASE/gpu_v3/md5.txt")"
+# cp-162 Arm G: BIN_DIR/TAU overrides (defaults reproduce the frozen v3b run).
+BIN_DIR="${BIN_DIR:-$BASE/gpu_v3}"
+BIN="${BIN:-$BIN_DIR/plp_gpu_cuda_v3}"
+MD5_EXPECT="$(cat "$BIN_DIR/md5.txt")"
 TIME="${TIME:-300}"
 POOL="${POOL:-16}"
 LS="${LOCK_S:-1}"
 LL="${LOCK_L:-1}"
-LOG="$BASE/logs/lock_pilot_s${LS}_l${LL}.log"
+TAU="${TAU:-1}"
+TAUSUF=""; [ "$TAU" != "1" ] && TAUSUF="_tau${TAU}"
+LOG="$BASE/logs/lock_pilot_s${LS}_l${LL}${TAUSUF}.log"
 
 md5_now() { md5sum "$BIN" | awk '{print $1}'; }
 log() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
@@ -32,36 +36,38 @@ N=$(wc -l < /tmp/pilot75_lock.list)
 log "pilot set: $N files (expect 75)"
 if [ "$N" != "75" ]; then log "ABORT pilot set wrong size"; exit 1; fi
 
-run_one() { # $1=file $2=dir $3=ls $4=ll
-  local f="$1" dir="$2" s_="$3" l_="$4" name out
+run_one() { # $1=file $2=dir $3=ls $4=ll $5=tau
+  local f="$1" dir="$2" s_="$3" l_="$4" t_="$5" name out extra=""
+  [ "$t_" != "1" ] && extra="--lock-tau $t_"
   name="$(basename "$f" .txt)"
   out="$dir/$name.json"
   [ -s "$out" ] && return 0
   if "$BIN" "$f" --seed 0 --time "$TIME" --eps 0.3 --theta 0.9 --order volume \
        --device 12 --stab-w1 4 --stab-diag --lock-s "$s_" --lock-l "$l_" \
-       --json > "$out" 2>>"$LOG"; then
+       $extra --json > "$out" 2>>"$LOG"; then
     return 0
   fi
-  log "FAIL device-mode $name lock($s_,$l_) -> per-seed fallback"
+  log "FAIL device-mode $name lock($s_,$l_) tau=$t_ -> per-seed fallback"
   rm -f "$out"
   local s
   for s in $(seq 0 11); do
     local so="$dir/${name}_s${s}.json"
     [ -s "$so" ] && continue
     "$BIN" "$f" --seed "$s" --time "$TIME" --eps 0.3 --theta 0.9 --order volume \
-      --stab-w1 4 --stab-diag --lock-s "$s_" --lock-l "$l_" --json > "$so" 2>>"$LOG" \
+      --stab-w1 4 --stab-diag --lock-s "$s_" --lock-l "$l_" $extra \
+      --json > "$so" 2>>"$LOG" \
       || log "FAIL fallback $name seed $s"
   done
 }
 export BIN TIME LOG
 export -f run_one
 
-DIR="$BASE/results_lock/w4_s${LS}_l${LL}"
+DIR="$BASE/results_lock/w4_s${LS}_l${LL}${TAUSUF}"
 mkdir -p "$DIR"
-log "=== lock($LS,$LL) start (pool=$POOL) ==="
+log "=== lock($LS,$LL) tau=$TAU start (pool=$POOL) ==="
 # shellcheck disable=SC2016
 xargs -a /tmp/pilot75_lock.list -P "$POOL" -I{} bash -c \
-  'run_one "$1" "$2" "$3" "$4"' _ {} "$DIR" "$LS" "$LL" 2>>"$LOG" || log "xargs rc $?"
+  'run_one "$1" "$2" "$3" "$4" "$5"' _ {} "$DIR" "$LS" "$LL" "$TAU" 2>>"$LOG" || log "xargs rc $?"
 done_cnt=$(find "$DIR" -name '*.json' -size +1c | wc -l)
 log "lock($LS,$LL) done: $done_cnt result files under $DIR"
 
