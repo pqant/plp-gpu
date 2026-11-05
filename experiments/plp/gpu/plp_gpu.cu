@@ -797,7 +797,8 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                                      int n_steps, int L, int W, int H,
                                      double eps, int first_fit,
                                      double lock_s, double lock_l,
-                                     double lock_tau) {
+                                     double lock_tau,
+                                     int guide_rows, int guide_scope) {
     extern __shared__ unsigned char dyn[];
     uint8_t*  s_bits   = dyn;                          // [0)       24576
     uint64_t* s_cand   = reinterpret_cast<uint64_t*>(dyn + 24576);
@@ -814,6 +815,8 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
     __shared__ int s_px, s_py, s_pz, s_poi, s_ox, s_oy, s_oz;  // pick publish
     __shared__ int s_selpick, s_idx, s_selwarp, s_gbase;  // Turn 7b select
     __shared__ long long s_tgtr;  // cp-160 v2 roulette target (thread 0 only)
+    __shared__ long long s_bestll;   // cp-166 PATH-A argmax best (thread-0 combine)
+    __shared__ long long s_wll[32];  // cp-166 PATH-A per-warp argmax partials
     __shared__ int s_upd;
     __shared__ uint64_t s_corner[8];
     __shared__ int s_kept[8], s_cout[8];
@@ -828,6 +831,15 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
     // and the weighted select on it cannot diverge a warp. lock-off
     // (ls == ll == 0) executes the frozen path with no extra draw.
     const bool lock_on = (lock_s != 0.0 || lock_l != 0.0);
+    // cp-166 PATH-A (program I): the LAST guide_rows of the K device rows are
+    // GUIDED -- their pick phase takes argmax of interlock_score_q_dev over
+    // the feasible pairs (PATHA_BRIEF); rows [0, K-guide_rows) stay frozen
+    // (production path, byte-identical decode). Block-uniform from the kernel
+    // args, so guarding the extra select cannot diverge a warp. guide_rows
+    // == 0 keeps every block on the exact v5 paths (R3 regression).
+    const bool guide_on =
+        (guide_rows > 0 && (int)blockIdx.x >= (int)gridDim.x - guide_rows);
+    const bool guide_all = (guide_scope != 0);  // all-picks vs eps-only
     DevRow* row = drows + blockIdx.x;
     DBox* fast = dfast + (size_t)blockIdx.x * n_items;
     // Turn 9: slot head gained `double score` (offset 2*sizeof(int)).
@@ -953,7 +965,21 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
             s_selpick = 0;
             if (!(first_fit || eps == 0.0)) {
                 if (mt_random(s_mt, &s_mti) >= 1.0 - eps) {
-                    if (lock_on) {
+                    if (guide_on) {
+                        // cp-166 PATH-A eps-scope: the eps branch of a guided
+                        // row takes the argmax select (s_selpick 3/4). RNG
+                        // parity (PATHA_BRIEF): the words v5 would have drawn
+                        // here are still drawn and DISCARDED -- lock_on keeps
+                        // the roulette u word (drawn in the select block,
+                        // s_selpick 3), lock-off keeps the randrange word
+                        // (drawn right here, value ignored).
+                        if (lock_on) {
+                            s_selpick = 3;
+                        } else {
+                            (void)mt_randrange(s_mt, &s_mti, s_cnt);
+                            s_selpick = 4;
+                        }
+                    } else if (lock_on) {
                         // v2 roulette: the weight total is NOT known here --
                         // the filter stays frozen (cp-161 pilot: per-pair
                         // weight accumulation in the filter butterfly cost
@@ -970,6 +996,11 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                             s_selpick = 1;
                         }
                     }
+                } else if (guide_on && guide_all) {
+                    // cp-166 PATH-A all-scope: the (1-eps) anchor pick of a
+                    // guided row takes the argmax too. No extra word -- the
+                    // v5 anchor branch draws nothing beyond the eps word.
+                    s_selpick = 4;
                 }
             }
         }
@@ -1165,6 +1196,67 @@ __global__ void decode_device_kernel(DevRow* __restrict__ drows,
                     s_pz = (int)(key >> 42);
                     s_poi = oi;
                 }
+            }
+            __syncthreads();           // final s_px..s_poi visible
+        }
+        if (s_selpick == 3 || s_selpick == 4) {
+            // cp-166 PATH-A (program I) guided-rows argmax: the winner is the
+            // argmax of interlock_score_q_dev over the set bits of s_bits,
+            // ties broken on the LOWEST pair index (deterministic, per
+            // PATHA_BRIEF). PICK PHASE only (FILTER rule from cp-161: per-pair
+            // accumulation inside the filter butterfly cost -63% n_passes);
+            // the Turn 7b hierarchy mirrors the group -> warp -> lane order
+            // with a MAX-reduce in place of the popcount sum. v = score in
+            // the upper 32 bits, (INT32_MAX - p) in the lower: integer max
+            // == argmax score, ties lowest p (scores are >= 0, p < 2^21).
+            // RNG parity: the eps word was already drawn by the pick block;
+            // s_selpick == 3 draws (and discards) the roulette u word here --
+            // same stream position as v5 (thread-0, after the eps word, no
+            // other draw in between); s_selpick == 4 consumes no second word
+            // (v5 anchor branch) or had randrange drawn in the pick block.
+            const int nJ = (n_pairs + 1023) >> 10;
+            if (tid == 0) s_bestll = -1;   // only thread 0 ever reads this
+            for (int j = 0; j < nJ; j++) {
+                const int p = tid + 1024 * j;
+                long long v = -1;
+                if (p < n_pairs && s_bits[p]) {
+                    const int ci = p / n_ors;
+                    const int oi = p - ci * n_ors;
+                    const uint64_t key = s_cand[ci];
+                    const int sq = interlock_score_q_dev(
+                        (int)(key & DEV_MASK21),
+                        (int)((key >> 21) & DEV_MASK21),
+                        (int)(key >> 42),
+                        ors[oi].x, ors[oi].y, ors[oi].z,
+                        L, W, fast, s_nfast, lock_s, lock_l);
+                    v = ((long long)(unsigned)sq << 32)
+                        | (long long)(0x7fffffff - p);
+                }
+                for (int o = 16; o; o >>= 1) {
+                    const long long u = __shfl_down_sync(0xffffffffu, v, o);
+                    if (u > v) v = u;
+                }
+                if (lane == 0) s_wll[w] = v;
+                __syncthreads();
+                if (tid == 0) {
+                    for (int x = 0; x < 32; x++)
+                        if (s_wll[x] > s_bestll) s_bestll = s_wll[x];
+                }
+                __syncthreads();       // s_wll free for group j+1
+            }
+            if (tid == 0) {
+                if (s_selpick == 3) (void)mt_random(s_mt, &s_mti);  // discard
+                // s_cnt > 0 on every path that sets s_selpick 3/4, so at
+                // least one pair is set and s_bestll >= 0.
+                const int p =
+                    (int)(0x7fffffff - (int)(s_bestll & 0xffffffffLL));
+                const int ci = p / n_ors;
+                const int oi = p - ci * n_ors;
+                const uint64_t key = s_cand[ci];
+                s_px = (int)(key & DEV_MASK21);
+                s_py = (int)((key >> 21) & DEV_MASK21);
+                s_pz = (int)(key >> 42);
+                s_poi = oi;
             }
             __syncthreads();           // final s_px..s_poi visible
         }
@@ -1450,6 +1542,8 @@ struct CudaDeviceBackend {
     int first_fit = 0;
     double lock_s = 0.0, lock_l = 0.0;   // cp-160 interlock guidance
     double lock_tau = 1.0;               // cp-162 Arm G weight temperature
+    int guide_rows = 0;                  // cp-166 PATH-A guided rows
+    int guide_scope = 0;                 // cp-166: 0 = eps, 1 = all
 
     static void check(const char* what, cudaError_t e) {
         if (e == cudaSuccess) return;
@@ -1472,7 +1566,8 @@ struct CudaDeviceBackend {
     void init(const plp::Instance& inst, int seed, int k, double eps_,
               bool ff, const std::string& order,
               double lock_s_ = 0.0, double lock_l_ = 0.0,
-              double lock_tau_ = 1.0) {
+              double lock_tau_ = 1.0,
+              int guide_rows_ = 0, int guide_scope_ = 0) {
         K = k;
         L = inst.L; W = inst.W; H = inst.H;
         eps = eps_;
@@ -1480,6 +1575,15 @@ struct CudaDeviceBackend {
         lock_s = lock_s_;
         lock_l = lock_l_;
         lock_tau = lock_tau_;
+        // cp-166 PATH-A: --guide-rows must be in [0, K] (PATHA_BRIEF).
+        if (guide_rows_ < 0 || guide_rows_ > k) {
+            std::fprintf(stderr,
+                         "--guide-rows must be in [0, K] (K=%d), got %d\n",
+                         k, guide_rows_);
+            std::exit(2);
+        }
+        guide_rows = guide_rows_;
+        guide_scope = guide_scope_ ? 1 : 0;
         n_types = (int)inst.items.size();
         if (L > 0x1FFFFF || W > 0x1FFFFF || H > 0x1FFFFF) {
             std::fprintf(stderr,
@@ -1562,7 +1666,7 @@ struct CudaDeviceBackend {
             d_rows, d_fast, d_slots, n_items, slot_stride, d_step_ti,
             d_ors_off, d_ors_n,
             d_ors, n_items, L, W, H, eps, first_fit, lock_s, lock_l,
-            lock_tau);
+            lock_tau, guide_rows, guide_scope);
         check("dev kernel", cudaGetLastError());
         stability_kernel<<<K, DEV_BLOCK>>>(d_slots, n_items, H, slot_stride);
         check("dev stability", cudaGetLastError());
@@ -1620,7 +1724,8 @@ std::vector<plp::RunResult> run_device(const plp::Instance& inst, int seed,
                                        CudaDeviceBackend& be,
                                        const plp::StabilityWeights& sw,
                                        bool stab_diag) {
-    be.init(inst, seed, K, eps, first_fit, order, sw.ls, sw.ll, sw.tau);
+    be.init(inst, seed, K, eps, first_fit, order, sw.ls, sw.ll, sw.tau,
+            sw.guide_rows, sw.guide_all);
     auto t0 = std::chrono::steady_clock::now();
     struct Pack {
         long long volume;
@@ -1795,6 +1900,7 @@ void usage(const char* prog) {
                  "[--single-pass] [--batch K] [--device K] [--json]\n"
                  "                 [--stab-w1 F] [--stab-w2 F] [--stab-diag] [--stab-band F]\n"
                  "                 [--lock-s F] [--lock-l F] [--lock-tau F]\n"
+                 "                 [--guide-rows N] [--guide-scope eps|all]\n"
                  "       %s --selftest | --rngdump N\n",
                  prog, prog);
 }
@@ -1845,6 +1951,18 @@ int main(int argc, char** argv) {
         else if (a == "--lock-s") sw.ls = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--lock-l") sw.ll = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--lock-tau") sw.tau = std::strtod(next(a.c_str()).c_str(), nullptr);
+        // cp-166 PATH-A (program I): guided device rows; 0 = off (v5 parity).
+        else if (a == "--guide-rows") sw.guide_rows = std::atoi(next(a.c_str()).c_str());
+        else if (a == "--guide-scope") {
+            const std::string sc = next(a.c_str());
+            if (sc == "eps") sw.guide_all = 0;
+            else if (sc == "all") sw.guide_all = 1;
+            else {
+                std::fprintf(stderr, "unknown --guide-scope '%s' (eps|all)\n",
+                             sc.c_str());
+                return 2;
+            }
+        }
         else if (a == "--json") as_json = true;
         else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] != '-') {

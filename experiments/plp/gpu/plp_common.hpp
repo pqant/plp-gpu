@@ -417,6 +417,17 @@ struct StabilityWeights {
                                  // (--stab-band F; volume >= vmax - F*V);
                                  // -1 = derived (4|w1| + |w2|) percent. Not
                                  // part of on()/lock_on(); host-only.
+    int guide_rows = 0;          // cp-166 program I (PATH-A): number of LAST
+                                 // device rows guided (--guide-rows N; rows
+                                 // [0, K-N) frozen, [K-N, K) guided). 0 = off
+                                 // (byte-identical to v5); validated <= K at
+                                 // device init. The CPU oracle ACCEPTS but
+                                 // does not replicate device guidance. Not
+                                 // part of on()/lock_on().
+    int guide_all = 0;           // cp-166: --guide-scope all (1) vs eps (0);
+                                 // all = every pick (anchor included) takes
+                                 // the guided argmax, eps = only the eps
+                                 // branch (anchor stays feas[0]).
     bool on() const { return w1 != 0.0 || w2 != 0.0; }
     bool lock_on() const { return ls != 0.0 || ll != 0.0; }
 };

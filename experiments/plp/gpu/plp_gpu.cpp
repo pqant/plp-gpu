@@ -73,6 +73,7 @@ void usage(const char* prog) {
                  "[--single-pass] [--json]\n"
                  "                 [--stab-w1 F] [--stab-w2 F] [--stab-diag] [--stab-band F]\n"
                  "                 [--lock-s F] [--lock-l F] [--lock-tau F]\n"
+                 "                 [--guide-rows N] [--guide-scope eps|all]\n"
                  "       %s --selftest\n",
                  prog, prog);
 }
@@ -114,6 +115,20 @@ int main(int argc, char** argv) {
         else if (a == "--lock-s") sw.ls = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--lock-l") sw.ll = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--lock-tau") sw.tau = std::strtod(next(a.c_str()).c_str(), nullptr);
+        // cp-166 PATH-A (program I): the CPU oracle ACCEPTS the guidance
+        // flags but does NOT replicate device guidance (device-mode
+        // production path only -- PATHA_BRIEF); parsed for CLI compatibility.
+        else if (a == "--guide-rows") sw.guide_rows = std::atoi(next(a.c_str()).c_str());
+        else if (a == "--guide-scope") {
+            const std::string sc = next(a.c_str());
+            if (sc == "eps") sw.guide_all = 0;
+            else if (sc == "all") sw.guide_all = 1;
+            else {
+                std::fprintf(stderr, "unknown --guide-scope '%s' (eps|all)\n",
+                             sc.c_str());
+                return 2;
+            }
+        }
         else if (a == "--json") as_json = true;
         else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] != '-') {
