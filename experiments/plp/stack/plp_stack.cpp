@@ -10,14 +10,22 @@
 // z2 == z. The final packing is additionally re-verified through the frozen
 // plp::check_feasible_one set before any JSON is emitted.
 //
-// Scoring (FSR-aware stack scoring, P2) is NOT implemented in P0/P1: the
-// objective is pure volume fill (fidelity). --scoring fsr aborts on purpose.
+// Scoring (P2, GO2_BRIEF OUR DELTA): --scoring off is the byte-identical
+// P0/P1 fidelity path. --scoring fsr breaks volume ties toward stable
+// blocks/placements; --scoring fsr-band ranks packings with the frozen
+// decoder selection key (w1*M1 + w2*(1-M2/100), w1=160 w2=200, band 0.015,
+// L1 lineage dose) inside the band, volume-only outside -- the mechanism
+// that carried the decoder class to m1 2.16, transplanted to the stack
+// engine. Volume stays the hard objective (lexicographic / band discipline);
+// m1 is never traded freely.
 //
 // Build (macOS/Linux): g++ -O3 -std=c++17 plp_stack.cpp -o plp_stack
 #include "../gpu/plp_common.hpp"
 
 #include <cassert>
 #include <ctime>
+#include <limits>
+#include <map>
 #include <set>
 
 namespace plp {
@@ -39,7 +47,85 @@ struct Block {
     long long vol = 0;    // packed box volume
     std::vector<int> cnt; // boxes per type (stock consumption)
     std::vector<BoxInBlock> boxes;
+    // Static scoring proxies (P2, computed once per block; never enter
+    // block_key/block_less so the mode-0 order stays byte-identical):
+    double m1_intra = 1.0;  // avg distinct in-block supporters of elevated boxes
+    double lat = 0.0;       // fraction of boxes with >=3 of 4 lateral sides touching
 };
+
+// Frozen stability dose from the L1 lineage (GO2_BRIEF scope lock): the
+// decoder selection key weights, reused verbatim as the stack-scoring dose.
+struct ScoreCfg {
+    int mode = 0;               // 0 off | 1 lex tie-break | 2 decoder-style band key
+    double w1 = 160.0, w2 = 200.0;
+    double band = 0.015;        // fraction of container volume (decoder convention)
+    int L = 0, W = 0;
+    long long V = 1;
+};
+inline bool score_on(const ScoreCfg* c) { return c && c->mode > 0; }
+inline double score_pr(const Block& b, const ScoreCfg& c) { return c.w1 * b.m1_intra + c.w2 * b.lat; }
+inline double score_reward(const std::vector<plp::PlacedBox>& placed, const ScoreCfg& c) {
+    return c.w1 * plp::m1_std(placed) + c.w2 * (1.0 - plp::m2_pct(placed, c.L, c.W) / 100.0);
+}
+
+// Mode-2 champion selection (decoder cp-164 hard-band discipline, transplanted
+// to cross-iteration use): candidates are ranked by RAW VOLUME outside the
+// band (vc < vm - band*V, vm = max volume ever seen) and by the frozen METRIC
+// inside it (vc >= vm - band*V) -- volume-first is a hard gate, the metric
+// never buys more than band*V of volume. The scalar key vc + rc*V/100 from the
+// decoder scan is NOT valid across iterations whose vc spans 0..V: with
+// rc ~ 160*m1 + 200 the reward term reaches 2-5V and pins the champion to an
+// early low-volume high-reward packing (smoke: fill collapsed 94 -> 74.3).
+// Comparisons are strict so ties keep the earliest candidate (determinism).
+inline bool banded_better(long long vc, double rc, long long cv, double cr,
+                          long long vm, const ScoreCfg& c) {
+    const double lo = (double)vm - c.band * (double)c.V;
+    const bool cin = (double)vc >= lo;
+    const bool cin_champ = (double)cv >= lo;
+    if (cin && !cin_champ) return true;
+    if (!cin && cin_champ) return false;
+    if (cin) return rc > cr || (rc == cr && vc > cv);   // metric rank, vol tie-break
+    return vc > cv;                                      // both outside: raw volume
+}
+
+// One-time static proxies per generated block (O(n^2) inside one block only).
+void block_stats(Block& b) {
+    const auto& bs = b.boxes;
+    std::map<long long, std::vector<const BoxInBlock*>> by_top;
+    std::vector<const BoxInBlock*> elev;
+    for (const auto& q : bs) {
+        by_top[(long long)q.z + q.h].push_back(&q);
+        if (q.z > 0) elev.push_back(&q);
+    }
+    long long tot = 0;
+    for (const auto* q : elev) {
+        auto it = by_top.find((long long)q->z);
+        if (it == by_top.end()) continue;
+        for (const auto* s : it->second) {
+            long long ox = std::min(q->x + q->w, s->x + s->w) - std::max(q->x, s->x);
+            if (ox <= 0) continue;
+            long long oy = std::min(q->y + q->d, s->y + s->d) - std::max(q->y, s->y);
+            if (oy > 0) tot++;
+        }
+    }
+    b.m1_intra = elev.empty() ? 1.0 : (double)tot / (double)elev.size();
+    long long good = 0;
+    auto ovl = [](int a0, int a1, int b0, int b1) { return std::min(a1, b1) > std::max(a0, b0); };
+    for (const auto& q : bs) {
+        int sides = 0;
+        for (const auto& p : bs) {
+            if (&p == &q) continue;
+            bool xz = ovl(q.x, q.x + q.w, p.x, p.x + p.w) && ovl(q.z, q.z + q.h, p.z, p.z + p.h);
+            bool yz = ovl(q.y, q.y + q.d, p.y, p.y + p.d) && ovl(q.z, q.z + q.h, p.z, p.z + p.h);
+            if (xz && p.x == q.x + q.w) sides |= 1;   // box on the +x face
+            if (xz && q.x == p.x + p.w) sides |= 2;   // box on the -x face
+            if (yz && p.y == q.y + q.d) sides |= 4;   // box on the +y face
+            if (yz && q.y == p.y + p.d) sides |= 8;   // box on the -y face
+        }
+        if (__builtin_popcount(sides) >= 3) good++;
+    }
+    b.lat = bs.empty() ? 0.0 : (double)good / (double)bs.size();
+}
 
 // Dedupe key per cp-172 design: (envelope, packing area, type multiset).
 // (The paper dedupes on envelope + box set; the packing area and per-type
@@ -148,6 +234,7 @@ std::vector<Block> gen_simple(const Instance& inst, size_t max_bl, double min_fr
     }
     std::sort(all.begin(), all.end(), block_less);
     if (all.size() > max_bl) all.resize(max_bl);
+    for (auto& b : all) block_stats(b);
     return all;
 }
 
@@ -222,6 +309,7 @@ std::vector<Block> gen_gp(const Instance& inst, size_t max_bl, double min_fr,
         }
     }
     std::sort(all.begin(), all.end(), block_less);
+    for (auto& b : all) block_stats(b);
     return all;
 }
 
@@ -284,18 +372,33 @@ bool block_supported(const Block& bl, const RS& rs, const std::vector<plp::FastB
 size_t gen_rs_blocklist(const RS& rs, const std::vector<int>& bres, size_t no_succ,
                         const std::vector<Block>& Bll,
                         const std::vector<plp::FastBox>& fast,
-                        std::vector<const Block*>& out) {
+                        std::vector<const Block*>& out, const ScoreCfg* cfg = nullptr) {
     out.clear();
     if (rs.mx <= 0 || rs.my <= 0 || rs.mz <= 0) return 0;
-    for (const auto& bl : Bll) {
-        if (bl.mx > rs.mx || bl.my > rs.my || bl.mz > rs.mz) continue;
-        bool stock = true;
+    size_t i = 0;
+    auto admissible = [&](const Block& bl) {
+        if (bl.mx > rs.mx || bl.my > rs.my || bl.mz > rs.mz) return false;
         for (size_t t = 0; t < bl.cnt.size(); t++)
-            if (bl.cnt[t] > bres[t]) { stock = false; break; }
-        if (!stock) continue;
-        if (!block_supported(bl, rs, fast)) continue;
+            if (bl.cnt[t] > bres[t]) return false;
+        return block_supported(bl, rs, fast);
+    };
+    for (; i < Bll.size(); i++) {
+        const Block& bl = Bll[i];
+        if (!admissible(bl)) continue;
         out.push_back(&bl);
         if (out.size() >= no_succ) break;
+    }
+    // P2 scoring: complete the volume-tie group of the first (highest-volume)
+    // admissible and order the candidate list by (vol desc, proxy desc).
+    // Mode 0 keeps the raw front-to-back generation order (byte-identical).
+    if (score_on(cfg) && !out.empty()) {
+        long long tv = out.front()->vol;
+        for (; i < Bll.size() && Bll[i].vol == tv; i++)
+            if (admissible(Bll[i])) out.push_back(&Bll[i]);
+        std::stable_sort(out.begin(), out.end(), [&](const Block* a, const Block* b) {
+            if (a->vol != b->vol) return a->vol > b->vol;
+            return score_pr(*a, *cfg) > score_pr(*b, *cfg);
+        });
     }
     return out.size();
 }
@@ -338,12 +441,12 @@ void restore_state(State& s, const RS& rs, const Block& bl, int pushed) {
 
 // complete_solution (Fig. 12): greedy largest-block fill until the stack is
 // empty or the stock is exhausted.
-void complete_solution(State& s, const std::vector<Block>& Bll) {
+void complete_solution(State& s, const std::vector<Block>& Bll, const ScoreCfg* cfg = nullptr) {
     std::vector<const Block*> cands;
     while (!s.stk.empty() && !bres_empty(s)) {
         RS rs = s.stk.back();
         s.stk.pop_back();
-        if (gen_rs_blocklist(rs, s.bres, 1, Bll, s.fast, cands) > 0)
+        if (gen_rs_blocklist(rs, s.bres, 1, Bll, s.fast, cands, cfg) > 0)
             update_state(s, rs, *cands[0]);
     }
 }
@@ -379,32 +482,57 @@ struct Ctx {
     const Block* stmpbest_first = nullptr;  // (i+1)-th block of stmpbest's path
     long long ptmpbest_v = -1;
     const Block* best_first = nullptr;
+    // P2 scoring auxiliaries (mode-gated; untouched when mode == 0):
+    long long vmax_seen = 0;
+    double stmpbest_r = -1.0, ptmpbest_r = -1.0;
 };
 
 void extend_solution(State& stmp, int max_add, int no_add, size_t ns,
                      const std::vector<Block>& Bll, Ctx& ctx,
-                     const Block* first_bl) {
+                     const Block* first_bl, const ScoreCfg* cfg = nullptr) {
     if (stmp.stk.empty() || bres_empty(stmp) || no_add == max_add) {
         State sc = stmp;
-        complete_solution(sc, Bll);
+        complete_solution(sc, Bll, cfg);
         long long vc = sc.v;
-        if (vc > ctx.stmpbest_v) {
+        bool better_s, better_p;
+        if (!score_on(cfg)) {
+            better_s = vc > ctx.stmpbest_v;
+            better_p = vc > ctx.ptmpbest_v;
+        } else if (cfg->mode == 1) {
+            // volume hard-first, stability reward only as a tie-break
+            double rc = score_reward(sc.placed, *cfg);
+            better_s = vc > ctx.stmpbest_v || (vc == ctx.stmpbest_v && rc > ctx.stmpbest_r);
+            better_p = vc > ctx.ptmpbest_v || (vc == ctx.ptmpbest_v && rc > ctx.ptmpbest_r);
+        } else {
+            // decoder-style band discipline (frozen dose): raw volume outside
+            // the band, metric-ranked inside it around the max volume ever
+            // seen in this selection (hard volume gate, cp-164 semantics).
+            ctx.vmax_seen = std::max(ctx.vmax_seen, vc);
+            double rc = score_reward(sc.placed, *cfg);
+            better_s = banded_better(vc, rc, ctx.stmpbest_v, ctx.stmpbest_r,
+                                     ctx.vmax_seen, *cfg);
+            better_p = banded_better(vc, rc, ctx.ptmpbest_v, ctx.ptmpbest_r,
+                                     ctx.vmax_seen, *cfg);
+        }
+        if (better_s) {
             ctx.stmpbest = stmp;
             ctx.stmpbest_v = vc;
             ctx.stmpbest_first = first_bl;
+            ctx.stmpbest_r = score_on(cfg) ? score_reward(sc.placed, *cfg) : -1.0;
         }
-        if (vc > ctx.ptmpbest_v && first_bl != nullptr) {
+        if (better_p && first_bl != nullptr) {
             ctx.ptmpbest_v = vc;
             ctx.best_first = first_bl;
+            ctx.ptmpbest_r = score_on(cfg) ? score_reward(sc.placed, *cfg) : -1.0;
         }
         return;
     }
     std::vector<const Block*> cands;
     RS top = stmp.stk.back();
-    size_t nbl = gen_rs_blocklist(top, stmp.bres, ns, Bll, stmp.fast, cands);
+    size_t nbl = gen_rs_blocklist(top, stmp.bres, ns, Bll, stmp.fast, cands, cfg);
     if (nbl == 0) {                       // bypass unfillable residual space
         stmp.stk.pop_back();
-        extend_solution(stmp, max_add, no_add, ns, Bll, ctx, first_bl);
+        extend_solution(stmp, max_add, no_add, ns, Bll, ctx, first_bl, cfg);
         stmp.stk.push_back(top);
         return;
     }
@@ -416,7 +544,7 @@ void extend_solution(State& stmp, int max_add, int no_add, size_t ns,
         // expansion of the FIRST phase (first_bl == nullptr). Phase j >= 2
         // starts from stmpbest whose path already carries it.
         extend_solution(stmp, max_add, no_add + 1, ns, Bll, ctx,
-                        (no_add == 0 && first_bl == nullptr) ? b : first_bl);
+                        (no_add == 0 && first_bl == nullptr) ? b : first_bl, cfg);
         restore_state(stmp, rs, *b, pushed);
     }
 }
@@ -449,9 +577,9 @@ std::vector<std::vector<int>> compositions(int ta) {
 // find_best_block: returns the best block for the top residual space, or
 // nullptr when none fits (nbl = 0 special case). s is pure input (paper).
 const Block* find_best_block(const State& s, int effort, int min_ns,
-                             const std::vector<Block>& Bll) {
+                             const std::vector<Block>& Bll, const ScoreCfg* cfg = nullptr) {
     std::vector<const Block*> cands;
-    size_t nbl = gen_rs_blocklist(s.stk.back(), s.bres, 2, Bll, s.fast, cands);
+    size_t nbl = gen_rs_blocklist(s.stk.back(), s.bres, 2, Bll, s.fast, cands, cfg);
     if (nbl == 0) return nullptr;
     if (nbl == 1) return cands[0];
 
@@ -465,8 +593,9 @@ const Block* find_best_block(const State& s, int effort, int min_ns,
             ctx.stmpbest = stmp;
             ctx.stmpbest_v = -1;
             ctx.stmpbest_first = part_first;
+            ctx.stmpbest_r = -1.0;
             size_t ns = (size_t)successors(effort, dj, min_ns);
-            extend_solution(stmp, dj, 0, ns, Bll, ctx, part_first);
+            extend_solution(stmp, dj, 0, ns, Bll, ctx, part_first, cfg);
             stmp = ctx.stmpbest;
             part_first = ctx.stmpbest_first;
         }
@@ -479,7 +608,9 @@ const Block* find_best_block(const State& s, int effort, int min_ns,
 // ---------------------------------------------------------------------------
 
 struct Best {
-    long long v = -1;
+    long long v = -1;          // max volume ever seen (band reference)
+    long long v_owner = -1;    // volume of the emitted packing
+    double r_owner = -1.0;     // reward of the emitted packing (mode-1/2 champion)
     std::vector<plp::PlacedBox> placed;
 };
 
@@ -490,7 +621,7 @@ double now_s() {
 
 void run_stage(const Instance& inst, const std::vector<Block>& Bll,
                double stage_limit, int min_ns, Best& best, long long& iterations,
-               int force_effort = -1) {
+               const ScoreCfg* cfg = nullptr, int force_effort = -1) {
     double t0 = now_s();
     int effort = force_effort > 0 ? force_effort : 1;
     iterations = 0;
@@ -502,12 +633,29 @@ void run_stage(const Instance& inst, const std::vector<Block>& Bll,
         s.stk.push_back({0, 0, 0, inst.L, inst.W, inst.H});
         std::vector<const Block*> tmp;
         while (!s.stk.empty()) {
-            const Block* bl = find_best_block(s, effort, min_ns, Bll);
+            const Block* bl = find_best_block(s, effort, min_ns, Bll, cfg);
             RS rs = s.stk.back();
             s.stk.pop_back();
             if (bl != nullptr) update_state(s, rs, *bl);
         }
-        if (s.v > best.v) { best.v = s.v; best.placed = s.placed; }
+        if (s.v > best.v) best.v = s.v;
+        if (!score_on(cfg)) {
+            if (s.v > best.v_owner) { best.v_owner = s.v; best.placed = s.placed; }
+        } else if (cfg->mode == 1) {
+            double rc = score_reward(s.placed, *cfg);
+            if (s.v > best.v_owner || (s.v == best.v_owner && rc > best.r_owner)) {
+                best.v_owner = s.v; best.r_owner = rc; best.placed = s.placed;
+            }
+        } else {
+            // decoder D4' band discipline (cp-164 hard-band transplanted):
+            // raw volume outside the band, metric rank inside; the champion
+            // is re-tested against the moving band every iteration so a
+            // champion displaced by a new max volume can be replaced.
+            double rc = score_reward(s.placed, *cfg);
+            if (banded_better(s.v, rc, best.v_owner, best.r_owner, best.v, *cfg)) {
+                best.v_owner = s.v; best.r_owner = rc; best.placed = s.placed;
+            }
+        }
         if (force_effort <= 0) effort *= 2;
         iterations++;
     } while (force_effort <= 0 && now_s() - t0 < stage_limit);
@@ -568,7 +716,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
             "usage: %s <instance> [--tlimit 600] [--min-fr 98] [--max-bl 2000]"
-            " [--min-ns 3] [--stage-split 1:2] [--scoring off|fsr] [--json]\n",
+            " [--min-ns 3] [--stage-split 1:2] [--scoring off|fsr|fsr-band] [--json]\n",
             argv[0]);
         return 1;
     }
@@ -601,9 +749,12 @@ int main(int argc, char** argv) {
         else if (a == "--json") as_json = true;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
-    if (scoring != "off") {
-        std::fprintf(stderr, "error: --scoring %s is a P2 feature (GO2_BRIEF) and is"
-                             " not implemented in the P0/P1 fidelity engine\n", scoring.c_str());
+    stack::ScoreCfg cfg;
+    if (scoring == "off") cfg.mode = 0;
+    else if (scoring == "fsr") cfg.mode = 1;
+    else if (scoring == "fsr-band") cfg.mode = 2;
+    else {
+        std::fprintf(stderr, "error: unknown --scoring %s (off|fsr|fsr-band)\n", scoring.c_str());
         return 3;
     }
 
@@ -615,6 +766,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    cfg.L = inst.L; cfg.W = inst.W; cfg.V = 1LL * inst.L * inst.W * inst.H;
     auto t0 = std::chrono::steady_clock::now();
     stack::Best best;
     long long it1 = 0, it2 = 0;
@@ -623,13 +775,13 @@ int main(int argc, char** argv) {
     std::vector<stack::Block> simple = stack::gen_simple(inst, max_bl, min_fr);
     {
         double lim = tlimit * split1 / (split1 + split2);
-        stack::run_stage(inst, simple, lim, min_ns, best, it1, dbg_effort);
+        stack::run_stage(inst, simple, lim, min_ns, best, it1, &cfg, dbg_effort);
     }
     // Stage 2: general packing blocks (seeds + simple seeds + combinations).
     std::vector<stack::Block> gp = stack::gen_gp(inst, max_bl, min_fr, simple);
     {
         double lim = tlimit * split2 / (split1 + split2);
-        stack::run_stage(inst, gp, lim, min_ns, best, it2, dbg_effort);
+        stack::run_stage(inst, gp, lim, min_ns, best, it2, &cfg, dbg_effort);
     }
     double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
@@ -658,7 +810,7 @@ int main(int argc, char** argv) {
     for (const auto& b : placed)
         r.placements.push_back({b.item_type, b.x, b.y, b.z, b.w, b.d, b.h});
     r.n_boxes = (int)placed.size();
-    r.volume = best.v < 0 ? 0 : best.v;
+    r.volume = best.v_owner < 0 ? 0 : best.v_owner;   // volume of the emitted packing
     r.score = stability_score(placed);
     r.fallback = false;
     r.n_passes = (int)(it1 + it2);
@@ -670,9 +822,9 @@ int main(int argc, char** argv) {
 
     double fill = 100.0 * (double)r.volume / (double)((long long)inst.L * inst.W * inst.H);
     std::fprintf(stderr, "[go2] %s boxes=%d fill=%.2f%% m1=%.3f m2=%.2f iters=%lld"
-                         " t=%.1fs bl1=%zu bl2=%zu\n",
+                         " t=%.1fs bl1=%zu bl2=%zu scoring=%s\n",
                  inst_path.c_str(), r.n_boxes, fill, r.m1, r.m2,
-                 (long long)r.n_passes, el, simple.size(), gp.size());
+                 (long long)r.n_passes, el, simple.size(), gp.size(), scoring.c_str());
 
     if (as_json) std::printf("%s\n", to_json(r).c_str());
     return 0;
