@@ -877,4 +877,195 @@ inline std::string to_json(const RunResult& r) {
     return o.str();
 }
 
+// Plain CPU feasibility backend (mirror of the frozen check_feasible_one).
+// Shared by the host oracle (plp_gpu.cpp) and the cp-170 LNS postpass.
+struct CpuBackend : FeasibilityBackend {
+    std::vector<uint8_t> check_all(const std::vector<Pt>& cand,
+                                   const std::vector<Pt>& ors,
+                                   const std::vector<FastBox>& fast,
+                                   int L, int W, int H) override {
+        std::vector<uint8_t> bits(cand.size() * ors.size(), 0);
+        for (size_t ci = 0; ci < cand.size(); ci++) {
+            int x = cand[ci][0], y = cand[ci][1], z = cand[ci][2];
+            for (size_t oi = 0; oi < ors.size(); oi++)
+                bits[ci * ors.size() + oi] =
+                    check_feasible_one(x, y, z, ors[oi], fast, L, W, H) ? 1 : 0;
+        }
+        return bits;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// cp-170 program M Phase 1 (CLIMB_BRIEF.md): LNS postpass over a completed
+// packing. Pre-registered mechanics -- per iteration: (1) remove the
+// n - (n*4)/5 boxes with the highest z-centers (ties lexicographic by
+// (x,y,z,w,d,h,item_type), then by index); (2) pin the rest, rebuild fast/
+// candidate sets from them with the frozen decode_pass corner-update rule;
+// (3) re-insert the removed boxes through the UNCHANGED decode step (eps
+// roulette/random pick / feas[0], C3 enforced by check_feasible_one), in
+// item_sequence order; (4) accept the candidate only on strict volume
+// improvement. With iters == 0 (default) nothing runs and outputs stay
+// byte-identical to the frozen v6. RNG per iteration: PyRng(base_seed + it);
+// callers pass base_seed = (uint64_t)seed * 1000003ull + 7919ull * row_index
+// (documented in CLIMB_BRIEF; independent of the pass-churn streams).
+// m1_pool_max (diagnostic only) is left at its pre-LNS value on purpose.
+// ---------------------------------------------------------------------------
+inline void lns_postpass(const Instance& inst, const std::string& order,
+                         double eps, const StabilityWeights& sw,
+                         FeasibilityBackend& be, RunResult& r,
+                         int iters, uint64_t base_seed, bool verbose = false) {
+    if (iters <= 0 || r.placements.empty()) return;
+    std::vector<PlacedBox> cur;
+    cur.reserve(r.placements.size());
+    for (const auto& p : r.placements)
+        cur.push_back({p[1], p[2], p[3], p[4], p[5], p[6], p[0]});
+    std::vector<std::vector<Pt>> orients;
+    orients.reserve(inst.items.size());
+    for (const auto& it : inst.items) orients.push_back(orientations(it));
+
+    auto vol_of = [](const std::vector<PlacedBox>& v) {
+        long long vol = 0;
+        for (const auto& b : v) vol += 1LL * b.w * b.d * b.h;
+        return vol;
+    };
+    long long cur_vol = vol_of(cur);
+
+    for (int it = 0; it < iters; it++) {
+        PyRng rng(base_seed + (uint64_t)it);
+        // (1) deterministic destroy: highest 2*z_center first.
+        std::vector<int> idx(cur.size());
+        for (size_t i = 0; i < idx.size(); i++) idx[i] = (int)i;
+        std::sort(idx.begin(), idx.end(), [&](int a, int b) {
+            const PlacedBox& A = cur[a];
+            const PlacedBox& B = cur[b];
+            long long ca = 2LL * A.z + A.h, cb = 2LL * B.z + B.h;
+            if (ca != cb) return ca > cb;
+            if (A.x != B.x) return A.x < B.x;
+            if (A.y != B.y) return A.y < B.y;
+            if (A.z != B.z) return A.z < B.z;
+            if (A.w != B.w) return A.w < B.w;
+            if (A.d != B.d) return A.d < B.d;
+            if (A.h != B.h) return A.h < B.h;
+            if (A.item_type != B.item_type) return A.item_type < B.item_type;
+            return a < b;
+        });
+        size_t nd = cur.size() - (cur.size() * 4) / 5;
+        // cp-170 AMENDMENT (pre-launch, CLIMB_BRIEF): repair re-decodes the
+        // FULL complement of the pinned set -- copies already pinned (first
+        // pinned_count[ti] pairs of each type in item_sequence order; copies
+        // of a type are interchangeable) are skipped, every other copy (the
+        // destroyed ones AND the never-placed remainders) is attempted
+        // through the unchanged decode step. Hole-filling by substitutes is
+        // the actual fill-gain mechanism; a destroyed copy that no longer
+        // fits may be replaced by any smaller remaining copy.
+        std::vector<int> pinned_count(inst.items.size(), 0);
+        for (size_t i = 0; i < cur.size(); i++) {
+            bool rm = false;
+            for (size_t j = 0; j < nd; j++)
+                if (idx[j] == (int)i) { rm = true; break; }
+            if (!rm) pinned_count[cur[i].item_type]++;
+        }
+
+        // (2) rebuild placed/fast/cand from the pinned remainder with the
+        // frozen decode_pass corner-update rule (inlined; frozen code).
+        std::vector<PlacedBox> placed;
+        std::vector<FastBox> fast;
+        std::vector<Pt> cand = {{0, 0, 0}};
+        for (size_t i = 0; i < cur.size(); i++) {
+            bool removed = false;
+            for (size_t j = 0; j < nd; j++)
+                if (idx[j] == (int)i) { removed = true; break; }
+            if (removed) continue;
+            const PlacedBox& b = cur[i];
+            placed.push_back(b);
+            fast.push_back({b.x, b.y, b.z, b.x + b.w, b.y + b.d, b.z + b.h});
+            std::vector<Pt> nc;
+            nc.reserve(cand.size() + 8);
+            for (const auto& p : cand)
+                if (!(b.x < p[0] && p[0] < b.x + b.w
+                      && b.y < p[1] && p[1] < b.y + b.d
+                      && b.z < p[2] && p[2] < b.z + b.h))
+                    nc.push_back(p);
+            for (int cx : {b.x, b.x + b.w})
+                for (int cy : {b.y, b.y + b.d})
+                    for (int cz : {b.z, b.z + b.h})
+                        nc.push_back({cx, cy, cz});
+            sort_dedup_pt(nc);
+            cand = std::move(nc);
+        }
+
+        // (3) re-insert removed copies through the unchanged decode step, in
+        // item_sequence order. Mirrors decode_pass lines 663-705 exactly
+        // (feas-empty consumes the copy, matching the frozen decoder).
+        for (auto [ti, copy] : item_sequence(inst, order)) {
+            (void)copy;
+            if (ti < 0 || (size_t)ti >= pinned_count.size()) continue;
+            if (pinned_count[ti] > 0) { pinned_count[ti]--; continue; }
+            const auto& ors = orients[ti];
+            if (ors.empty()) continue;
+            std::vector<uint8_t> bits = be.check_all(cand, ors, fast,
+                                                     inst.L, inst.W, inst.H);
+            std::vector<std::array<int, 4>> feas;
+            for (size_t ci = 0; ci < cand.size(); ci++) {
+                int x = cand[ci][0], y = cand[ci][1], z = cand[ci][2];
+                for (size_t oi = 0; oi < ors.size(); oi++)
+                    if (bits[ci * ors.size() + oi])
+                        feas.push_back({x, y, z, (int)oi});
+            }
+            if (feas.empty()) continue;
+            std::array<int, 4> pick;
+            if (eps != 0.0) {
+                if (rng.random() >= 1.0 - eps)
+                    pick = sw.lock_on()
+                        ? roulette_pick(feas, ors, inst.L, inst.W, fast, sw, rng)
+                        : feas[(size_t)rng.randrange((int)feas.size())];
+                else
+                    pick = feas[0];
+            } else {
+                pick = feas[0];
+            }
+            int w = ors[pick[3]][0], d = ors[pick[3]][1], h = ors[pick[3]][2];
+            placed.push_back({pick[0], pick[1], pick[2], w, d, h, ti});
+            fast.push_back({pick[0], pick[1], pick[2],
+                            pick[0] + w, pick[1] + d, pick[2] + h});
+            std::vector<Pt> nc;
+            nc.reserve(cand.size() + 8);
+            for (const auto& p : cand)
+                if (!(pick[0] < p[0] && p[0] < pick[0] + w
+                      && pick[1] < p[1] && p[1] < pick[1] + d
+                      && pick[2] < p[2] && p[2] < pick[2] + h))
+                    nc.push_back(p);
+            for (int cx : {pick[0], pick[0] + w})
+                for (int cy : {pick[1], pick[1] + d})
+                    for (int cz : {pick[2], pick[2] + h})
+                        nc.push_back({cx, cy, cz});
+            sort_dedup_pt(nc);
+            cand = std::move(nc);
+        }
+
+        // (4) strict-improvement acceptance.
+        long long vol = vol_of(placed);
+        if (verbose)
+            std::fprintf(stderr, "[lns] row_seed=%llu it=%d vol %lld->%lld %s\n",
+                         (unsigned long long)base_seed, it, cur_vol, vol,
+                         vol > cur_vol ? "ACCEPT" : "keep");
+        if (vol > cur_vol) {
+            cur = std::move(placed);
+            cur_vol = vol;
+        }
+    }
+
+    r.placements.clear();
+    for (const auto& b : cur)
+        r.placements.push_back({b.item_type, b.x, b.y, b.z, b.w, b.d, b.h});
+    r.n_boxes = (int)cur.size();
+    r.volume = cur_vol;
+    r.score = stability_score(cur);
+    if (sw.on()) {
+        r.stab_on = true;
+        r.m1 = m1_std(cur);
+        r.m2 = m2_pct(cur, inst.L, inst.W);
+    }
+}
+
 }  // namespace plp

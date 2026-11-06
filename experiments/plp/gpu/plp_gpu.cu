@@ -1901,6 +1901,7 @@ void usage(const char* prog) {
                  "                 [--stab-w1 F] [--stab-w2 F] [--stab-diag] [--stab-band F]\n"
                  "                 [--lock-s F] [--lock-l F] [--lock-tau F]\n"
                  "                 [--guide-rows N] [--guide-scope eps|all]\n"
+                 "                 [--lns-iter N]\n"
                  "       %s --selftest | --rngdump N\n",
                  prog, prog);
 }
@@ -1915,6 +1916,9 @@ int main(int argc, char** argv) {
     bool no_theta = false, first_fit = false, single_pass = false, as_json = false;
     int batch = 0;   // 2a: K independent rows (row k = PyRng(seed + k)); 0 = off
     int device = 0;  // 2b: K device-driven rows (state on device); 0 = off
+    // cp-170 program M (CLIMB_BRIEF.md): LNS postpass iterations on the
+    // selected row packings; 0 = off (byte-identical to the frozen v6).
+    int lns_iter = 0;
     // cp-159 stability reward: percent-of-container-volume units; both zero
     // (default) keeps selection bit-identical to the frozen D4'.
     StabilityWeights sw;
@@ -1944,6 +1948,7 @@ int main(int argc, char** argv) {
         else if (a == "--single-pass") single_pass = true;
         else if (a == "--batch") batch = std::atoi(next(a.c_str()).c_str());
         else if (a == "--device") device = std::atoi(next(a.c_str()).c_str());
+        else if (a == "--lns-iter") lns_iter = std::atoi(next(a.c_str()).c_str());
         else if (a == "--stab-w1") sw.w1 = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--stab-w2") sw.w2 = std::strtod(next(a.c_str()).c_str(), nullptr);
         else if (a == "--stab-diag") stab_diag = true;
@@ -2027,6 +2032,14 @@ int main(int argc, char** argv) {
         auto results = run_device(inst, seed, device, time_s, eps,
                                   no_theta ? nullptr : &theta, order,
                                   first_fit, single_pass, be, sw, stab_diag);
+        // cp-170 program M: host-side LNS postpass (CPU backend = exact
+        // frozen check_feasible_one semantics; deterministic per-row seeds).
+        if (lns_iter > 0) {
+            CpuBackend lb;
+            for (int k = 0; k < device; k++)
+                lns_postpass(inst, order, eps, sw, lb, results[k], lns_iter,
+                             (uint64_t)seed * 1000003ull + 7919ull * (uint64_t)k);
+        }
         std::cout << "{\"K\": " << device << ", \"n_passes\": "
                   << results[0].n_passes << ", \"time_s\": "
                   << py_repr(results[0].time_s) << ", \"rows\": [";
@@ -2040,6 +2053,12 @@ int main(int argc, char** argv) {
     CudaBackend be;
     RunResult r = run(inst, seed, time_s, eps, no_theta ? nullptr : &theta,
                       order, first_fit, single_pass, be, sw, stab_diag);
+    // cp-171: LNS postpass on the non-device (per-seed fallback) path too --
+    // the brief's mechanics apply per packing, so fallback rows stay
+    // consistent with device rows. iters==0 keeps output byte-identical v6.
+    if (lns_iter > 0)
+        lns_postpass(inst, order, eps, sw, be, r, lns_iter,
+                     (uint64_t)seed * 1000003ull, true);
     if (as_json) {
         std::cout << to_json(r) << "\n";
     } else {

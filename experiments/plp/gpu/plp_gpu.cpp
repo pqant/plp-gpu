@@ -74,6 +74,7 @@ void usage(const char* prog) {
                  "                 [--stab-w1 F] [--stab-w2 F] [--stab-diag] [--stab-band F]\n"
                  "                 [--lock-s F] [--lock-l F] [--lock-tau F]\n"
                  "                 [--guide-rows N] [--guide-scope eps|all]\n"
+                 "                 [--lns-iter N]\n"
                  "       %s --selftest\n",
                  prog, prog);
 }
@@ -89,6 +90,8 @@ int main(int argc, char** argv) {
     // cp-159 stability reward (mirrors the CUDA build; see plp_common.hpp).
     StabilityWeights sw;
     bool stab_diag = false;
+    // cp-170 program M (CLIMB_BRIEF.md): LNS postpass; 0 = off (frozen v6).
+    int lns_iter = 0;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -129,6 +132,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--lns-iter") lns_iter = std::atoi(next(a.c_str()).c_str());
         else if (a == "--json") as_json = true;
         else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] != '-') {
@@ -156,6 +160,11 @@ int main(int argc, char** argv) {
     HostBackend be;
     RunResult r = run(inst, seed, time_s, eps, no_theta ? nullptr : &theta,
                       order, first_fit, single_pass, be, sw, stab_diag);
+    // cp-170 program M (CLIMB_BRIEF.md): optional LNS postpass; the CPU
+    // oracle validates the mechanics (fill gain, determinism) before GPU.
+    if (lns_iter > 0)
+        lns_postpass(inst, order, eps, sw, be, r, lns_iter,
+                     (uint64_t)seed * 1000003ull, true);
     if (as_json) {
         std::cout << to_json(r) << "\n";
     } else {
