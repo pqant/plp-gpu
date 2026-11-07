@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""GO5 frozen post-hoc selector (GO5_BRIEF.md, rule registered cp-178 before
+any GO5 data was seen; generalizes select_go4.py to the six-arm portfolio).
+
+Pool per instance: union of (candidates + champion) of frozen arms A1..A6
+over the instance, plus the GO4 pilot/campaign champions and the CLOSED
+GO2 P1/P2/P2-SWEEP and GO3 pilot champion sources.
+eligible(c) <=> m1_std >= 2.02 AND m2_pct <= 8.50 AND C3 clean for c's
+placements (fsr_report predicate, TAU = 0.5). selected = argmax fill over
+eligible; ties: m1 desc, m2 asc, arm order (A1-cands, A1-champ, A2-cands,
+A2-champ, ..., A6-cands, A6-champ, go4, sweep, p2, p1, go3), insertion
+order. fallback = that instance's GO2_p2_sweep champion verbatim (registered
+row 90.338 / 2.130 / 6.943). Means are reported over the selected union
+fallback rows; the per-row source column is always disclosed.
+
+Gates (fixed BEFORE the first GO5 run, GO5_BRIEF):
+  pilot    (count 10):  CONTINUE iff mean best-fill (eligible else fallback)
+                        >= 93.0 AND >= 8/10 instances have an eligible cand.
+  campaign (count 100): PASS iff mean fill >= 92.5 AND mean m1 >= 2.02 AND
+                        mean m2 <= 8.50 AND C3 == 0; WIN reported only if
+                        mean fill >= 94.51.
+
+Usage:
+    python select_go5.py --stage pilot --count 10
+    python select_go5.py --stage campaign --count 100
+"""
+import argparse
+import json
+import math
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "blockproof"))
+from m1_metric import read_container  # noqa: E402
+from collections import defaultdict  # noqa: E402
+
+TAU = 0.5  # compile-time C3 support-ratio bound (fsr_report.py, plp_common.hpp)
+
+M1_FLOOR = 2.02   # class-matched HBal BR1 M1 floor (Ramos 2015, Tables 2.7/2.8)
+M2_CEIL = 8.50    # class-matched HBal BR1 M2 ceiling
+FILL_GATE_PILOT = 93.0
+ARMS = ("A1", "A2", "A3", "A4", "A5", "A6")
+ARM_ORDER = {}
+for _i, _a in enumerate(ARMS):
+    ARM_ORDER["%s-cands" % _a] = 2 * _i
+    ARM_ORDER["%s-champ" % _a] = 2 * _i + 1
+for _j, _a in enumerate(("go4", "sweep", "p2", "p1", "go3")):
+    ARM_ORDER[_a] = 2 * len(ARMS) + _j
+BASE = os.path.dirname(os.path.abspath(__file__))
+INST = os.path.join(BASE, "..", "data", "instances_full")
+SRC_ARMS = {"sweep": "results_guide/GO2_p2_sweep",
+            "p2": "results_guide/GO2_p2",
+            "p1": "results_guide/GO2_p1",
+            "go3": "results_guide/GO3_pilot"}
+GO4_DIRS = ("results_guide/GO4_campaign", "results_guide/GO4_pilot")
+
+
+def c3_violations(placements):
+    """Count elevated boxes whose support ratio falls below TAU.
+
+    Mirrors fsr_report.support_ratios (frozen C3 predicate from
+    plp_common.hpp check_feasible_one): supporters are boxes with their top
+    face at the box bottom; the ratio is summed positive xy overlap area
+    over the box footprint. Integer coordinates -> exact comparisons.
+    """
+    by_top = defaultdict(list)
+    for p in placements:
+        _, x, y, z, dx, dy, dz = p
+        by_top[z + dz].append((x, y, dx, dy))
+    bad = 0
+    for p in placements:
+        _, x, y, z, dx, dy, dz = p
+        if z == 0:
+            continue
+        s = 0
+        for sx, sy, sdx, sdy in by_top.get(z, ()):
+            ox = min(x + dx, sx + sdx) - max(x, sx)
+            if ox <= 0:
+                continue
+            oy = min(y + dy, sy + sdy) - max(y, sy)
+            if oy > 0:
+                s += ox * oy
+        if s / (dx * dy) < TAU:
+            bad += 1
+    return bad
+
+
+def champ_cand(d, V, arm):
+    return {"fill": 100.0 * d["volume_cm3"] / V, "m1": d["m1"], "m2": d["m2"],
+            "placements": d["placements"], "arm": arm, "seq": -1,
+            "c3": c3_violations(d["placements"])}
+
+
+def eligible(c):
+    return c["m1"] >= M1_FLOOR and c["m2"] <= M2_CEIL and c["c3"] == 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stage", required=True, choices=("pilot", "campaign"))
+    ap.add_argument("--count", type=int, required=True)
+    args = ap.parse_args()
+
+    rows = []
+    for n in range(1, args.count + 1):
+        name = "BR1_%03d" % n
+        L, W, H = read_container(name, [INST])
+        V = L * W * H
+        pool = []
+        for arm in ARMS:
+            gpath = os.path.join(BASE, "results_guide",
+                                 "GO5_%s_%s" % (args.stage, arm), name + ".json")
+            if not os.path.isfile(gpath):
+                print("MISSING GO5 result %s" % gpath)
+                sys.exit(2)
+            d = json.load(open(gpath))
+            for i, x in enumerate(d.get("cands", [])):
+                pool.append({"fill": 100.0 * x["v"] / V, "m1": x["m1"], "m2": x["m2"],
+                             "placements": x["placements"], "arm": "%s-cands" % arm,
+                             "seq": i, "c3": c3_violations(x["placements"])})
+            pool.append(champ_cand(d, V, "%s-champ" % arm))
+        for gd in GO4_DIRS:
+            p = os.path.join(BASE, gd, name + ".json")
+            if os.path.isfile(p):
+                pool.append(champ_cand(json.load(open(p)), V, "go4"))
+        for arm in ("sweep", "p2", "p1", "go3"):
+            p = os.path.join(BASE, SRC_ARMS[arm], name + ".json")
+            if os.path.isfile(p):
+                pool.append(champ_cand(json.load(open(p)), V, arm))
+        elig = [c for c in pool if eligible(c)]
+        elig.sort(key=lambda c: (-c["fill"], -c["m1"], c["m2"],
+                                 ARM_ORDER[c["arm"]], c["seq"]))
+        fb = next(c for c in pool if c["arm"] == "sweep")  # registered fallback
+        sel = elig[0] if elig else fb
+        rows.append({"inst": name, "src": sel["arm"] if elig else "fallback(sweep)",
+                     "fill": sel["fill"], "m1": sel["m1"], "m2": sel["m2"],
+                     "c3": sel["c3"], "n_pool": len(pool), "n_elig": len(elig),
+                     "bestfill": sel["fill"], "any_elig": bool(elig)})
+
+    n = len(rows)
+    fill = [r["fill"] for r in rows]
+    m1 = [r["m1"] for r in rows]
+    m2 = [r["m2"] for r in rows]
+    c3_tot = sum(r["c3"] for r in rows)
+    n_sel = sum(1 for r in rows if r["any_elig"])
+    bestfill_mean = sum(r["bestfill"] for r in rows) / n
+    need = math.ceil(0.8 * args.count) if args.stage == "pilot" else 0
+
+    print("| instance | source | fill %% | M1 | M2 | C3 | pool | eligible |")
+    print("|---|---|---|---|---|---|---|---|")
+    for r in rows:
+        print("| %s | %s | %.3f | %.3f | %.2f | %d | %d | %d |"
+              % (r["inst"], r["src"], r["fill"], r["m1"], r["m2"], r["c3"],
+                 r["n_pool"], r["n_elig"]))
+    print()
+    print("n=%d  MEANS (selected union fallback): fill %.3f  m1 %.3f  m2 %.3f  C3 %d"
+          % (n, sum(fill) / n, sum(m1) / n, sum(m2) / n, c3_tot))
+    print("selected-by-chooser rows: %d/%d  fallback rows: %d" % (n_sel, n, n - n_sel))
+    print("min fill %.2f  max fill %.2f  max m1 %.3f" % (min(fill), max(fill), max(m1)))
+    print("mean best-fill (eligible else fallback): %.3f" % bestfill_mean)
+    if args.stage == "pilot":
+        ok = bestfill_mean >= FILL_GATE_PILOT and n_sel >= need
+        print("G1 PORTFOLIO PILOT GATE (mean best-fill >= %.1f AND >= %d/%d eligible): %s"
+              % (FILL_GATE_PILOT, need, n, "GO -> campaign" if ok else "FAIL -> ladder step 3"))
+    else:
+        ok = (sum(fill) / n >= 92.5 and sum(m1) / n >= M1_FLOOR
+              and sum(m2) / n <= M2_CEIL and c3_tot == 0)
+        win = sum(fill) / n >= 94.51
+        print("G2 CAMPAIGN GATE (mean fill >= 92.5 AND m1 >= 2.02 AND m2 <= 8.50 AND C3 == 0): %s"
+              % ("PASS" if ok else "FAIL"))
+        print("WIN TARGET (reported only if reached): mean fill 94.51 -> %s"
+              % ("REACHED" if win else "not reached"))
+
+
+if __name__ == "__main__":
+    main()
