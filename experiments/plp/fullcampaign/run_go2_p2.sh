@@ -4,13 +4,16 @@
 # fill >= 90.0 AND mean m1 >= 2.02 AND C3 == 0). Default engine flags
 # (--max-bl 2000 --min-fr 98 --min-ns 3 --stage-split 1:2) plus the
 # pre-registered --tlimit 600 per-instance cap and --scoring <variant>.
+# P2-SWEEP (cp-176): EMIT_BAND env adds --emit-band F (champion-emission
+# band only; guidance band stays frozen at the registered 0.015).
 # Pilot: COUNT=10 DIR=<pilot dir>. Campaign: defaults (COUNT=100, DIR=GO2_p2).
 # Pool 10, md5 pre+post lock, resume-safe (non-empty JSON skipped).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"        # experiments/plp
 BIN="$ROOT/stack/plp_stack"
-MD5_WANT=90859d260ffde082eb49cd7277a819ed      # build with P2 scoring (modes 0/1/2, band-fix)
+MD5_WANT=00736b62cf68bcd4aa0f6a14b4faa84e      # build with P2-SWEEP (cap-retention pr-bias + --emit-band)
 SCORING="${SCORING:?SCORING required: fsr|fsr-band}"
+EMIT_BAND="${EMIT_BAND:-}"                      # "" = binary default (both bands 0.015)
 TLIMIT="${TLIMIT:-600}"
 POOL="${POOL:-10}"
 COUNT="${COUNT:-100}"
@@ -31,12 +34,18 @@ if [ "$M" != "$MD5_WANT" ]; then log "ABORT md5 mismatch $M want $MD5_WANT"; exi
 log "md5 pre-lock OK $M"
 
 run_one() {
-  local f="$1" dir="$2" tlim="$3" scoring="$4" name out
+  local f="$1" dir="$2" tlim="$3" scoring="$4" emit="$5" name out
   name="$(basename "$f" .txt)"
   out="$dir/$name.json"
   [ -s "$out" ] && return 0
-  if "$BIN" "$f" --tlimit "$tlim" --json --scoring "$scoring" > "$out" 2>>"$LOG"; then
-    return 0
+  if [ -n "$emit" ]; then
+    if "$BIN" "$f" --tlimit "$tlim" --json --scoring "$scoring" --emit-band "$emit" > "$out" 2>>"$LOG"; then
+      return 0
+    fi
+  else
+    if "$BIN" "$f" --tlimit "$tlim" --json --scoring "$scoring" > "$out" 2>>"$LOG"; then
+      return 0
+    fi
   fi
   log "FAIL $name (exit $?) -- removing partial $out"
   rm -f "$out"
@@ -55,10 +64,10 @@ N=$(wc -l < "$LIST" | tr -d ' ')
 log "GO2_p2 set: $N files (expect $COUNT)"
 if [ "$N" != "$COUNT" ]; then log "ABORT GO2_p2 set wrong size"; exit 1; fi
 
-log "=== GO2 P2 start (scoring=$SCORING tlimit=$TLIMIT pool=$POOL count=$COUNT dir=$DIR) ==="
+log "=== GO2 P2 start (scoring=$SCORING emit_band=${EMIT_BAND:-default} tlimit=$TLIMIT pool=$POOL count=$COUNT dir=$DIR) ==="
 # shellcheck disable=SC2016
 xargs -P "$POOL" -I{} bash -c \
-  'run_one "$1" "$2" "$3" "$4"' _ {} "$DIR" "$TLIMIT" "$SCORING" < "$LIST" 2>>"$LOG" || log "xargs rc $?"
+  'run_one "$1" "$2" "$3" "$4" "$5"' _ {} "$DIR" "$TLIMIT" "$SCORING" "$EMIT_BAND" < "$LIST" 2>>"$LOG" || log "xargs rc $?"
 DONE_CNT=$(find "$DIR" -name '*.json' -size +1c | wc -l | tr -d ' ')
 log "GO2 P2 done: $DONE_CNT result files under $DIR"
 

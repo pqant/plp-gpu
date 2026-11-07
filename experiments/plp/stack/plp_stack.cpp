@@ -17,7 +17,11 @@
 // L1 lineage dose) inside the band, volume-only outside -- the mechanism
 // that carried the decoder class to m1 2.16, transplanted to the stack
 // engine. Volume stays the hard objective (lexicographic / band discipline);
-// m1 is never traded freely.
+// m1 is never traded freely. P2-SWEEP (GO2_BRIEF AMENDMENT-2) adds
+// --emit-band: widens only the champion-emission band (run_stage), the
+// guidance band stays frozen at the registered 0.015; --band sets both.
+// The scored block-generation path also gains pr-biased cap retention
+// (block_less_pr) so volume truncation keeps stability-diverse blocks.
 //
 // Build (macOS/Linux): g++ -O3 -std=c++17 plp_stack.cpp -o plp_stack
 #include "../gpu/plp_common.hpp"
@@ -58,7 +62,8 @@ struct Block {
 struct ScoreCfg {
     int mode = 0;               // 0 off | 1 lex tie-break | 2 decoder-style band key
     double w1 = 160.0, w2 = 200.0;
-    double band = 0.015;        // fraction of container volume (decoder convention)
+    double band = 0.015;        // guidance band (frozen decoder dose; P2-SWEEP lock)
+    double emit_band = 0.015;   // champion-emission band (P2-SWEEP sweep knob)
     int L = 0, W = 0;
     long long V = 1;
 };
@@ -77,9 +82,12 @@ inline double score_reward(const std::vector<plp::PlacedBox>& placed, const Scor
 // rc ~ 160*m1 + 200 the reward term reaches 2-5V and pins the champion to an
 // early low-volume high-reward packing (smoke: fill collapsed 94 -> 74.3).
 // Comparisons are strict so ties keep the earliest candidate (determinism).
+// The band fraction is passed explicitly: guidance selections (extend_solution)
+// always use the frozen cfg.band; champion emission (run_stage) may widen via
+// cfg.emit_band (P2-SWEEP knob, GO2_BRIEF AMENDMENT-2).
 inline bool banded_better(long long vc, double rc, long long cv, double cr,
-                          long long vm, const ScoreCfg& c) {
-    const double lo = (double)vm - c.band * (double)c.V;
+                          long long vm, const ScoreCfg& c, double band) {
+    const double lo = (double)vm - band * (double)c.V;
     const bool cin = (double)vc >= lo;
     const bool cin_champ = (double)cv >= lo;
     if (cin && !cin_champ) return true;
@@ -147,6 +155,18 @@ bool block_less(const Block& a, const Block& b) {
     return block_key(a) < block_key(b);   // deterministic total order
 }
 
+// P2-SWEEP (cp-176) cap retention: same volume discipline as block_less but
+// exact-volume ties break toward the frozen stability proxy, so the max_bl
+// truncation keeps bridging variants instead of dropping them behind
+// same-volume column blocks. Requires block_stats to have run on both sides.
+// Strict; residual ties fall through to block_less (earliest-kept).
+inline bool block_less_pr(const Block& a, const Block& b, const ScoreCfg& c) {
+    if (a.vol != b.vol) return a.vol > b.vol;
+    const double sa = score_pr(a, c), sb = score_pr(b, c);
+    if (sa != sb) return sa > sb;
+    return block_less(a, b);
+}
+
 // (ii.1) stock, (ii.2) container fit, (ii.3) contact surfaces,
 // (ii.4) min_fr; packing-area condition (Table 1) + height condition per
 // combination direction. dir: 0 = b right of a (x), 1 = b behind a (y),
@@ -202,7 +222,8 @@ bool try_combine(const Block& a, const Block& b, int dir, const Instance& inst,
 
 // Stage-1 list: simple blocks (nx x ny x nz identical boxes, one
 // orientation), packing area = full top.
-std::vector<Block> gen_simple(const Instance& inst, size_t max_bl, double min_fr) {
+std::vector<Block> gen_simple(const Instance& inst, size_t max_bl, double min_fr,
+                              const ScoreCfg* cfg = nullptr) {
     size_t T = inst.items.size();
     std::vector<Block> all;
     for (size_t ti = 0; ti < T; ti++) {
@@ -232,9 +253,20 @@ std::vector<Block> gen_simple(const Instance& inst, size_t max_bl, double min_fr
                 }
         }
     }
-    std::sort(all.begin(), all.end(), block_less);
+    if (score_on(cfg)) {
+        // P2-SWEEP supply side: the max_bl cap bound 71/100 BR1 instances in
+        // P1/P2 and volume-only truncation discarded same-volume bridging
+        // variants. Compute the static proxies BEFORE the cap and rank with
+        // the pr-biased comparator so the kept set holds the more stable
+        // same-volume blocks. Mode 0 keeps the byte-identical path below.
+        for (auto& b : all) block_stats(b);
+        std::sort(all.begin(), all.end(),
+                  [&](const Block& a, const Block& b) { return block_less_pr(a, b, *cfg); });
+    } else {
+        std::sort(all.begin(), all.end(), block_less);
+    }
     if (all.size() > max_bl) all.resize(max_bl);
-    for (auto& b : all) block_stats(b);
+    for (auto& b : all) block_stats(b);   // idempotent for the scored path
     return all;
 }
 
@@ -243,7 +275,7 @@ std::vector<Block> gen_simple(const Instance& inst, size_t max_bl, double min_fr
 // GP block per Sec. 3.3.1). Recursive bottom-up combinations (ii), dedup,
 // max_bl cap (biggest-volume candidates kept), volume-descending sort.
 std::vector<Block> gen_gp(const Instance& inst, size_t max_bl, double min_fr,
-                          const std::vector<Block>& simple) {
+                          const std::vector<Block>& simple, const ScoreCfg* cfg = nullptr) {
     std::vector<Block> all;
     std::set<BlockKey> seen;
     size_t T = inst.items.size();
@@ -268,7 +300,13 @@ std::vector<Block> gen_gp(const Instance& inst, size_t max_bl, double min_fr,
         }
     }
     for (const auto& sb : simple) add(Block(sb));
-    std::sort(all.begin(), all.end(), block_less);
+    if (score_on(cfg)) {
+        for (auto& b : all) block_stats(b);   // seeds + simple, pr-sort-ready
+        std::sort(all.begin(), all.end(),
+                  [&](const Block& a, const Block& b) { return block_less_pr(a, b, *cfg); });
+    } else {
+        std::sort(all.begin(), all.end(), block_less);
+    }
     std::vector<size_t> frontier(all.size());
     for (size_t i = 0; i < all.size(); i++) frontier[i] = i;
 
@@ -292,13 +330,26 @@ std::vector<Block> gen_gp(const Instance& inst, size_t max_bl, double min_fr,
                     }
                 }
                 if (cand.size() > cand_cap) {
+                    // prune stays VOLUME-ONLY (P2-SWEEP): candidate lists run
+                    // to 8x the final cap; block_stats on every pre-prune
+                    // candidate would explode gen time. The 8x slack keeps
+                    // the volume prune statistically safe.
                     std::nth_element(cand.begin(), cand.begin() + (long long)(cand_cap / 2),
                                      cand.end(), block_less);
                     cand.resize(cand_cap / 2);
                 }
             }
         }
-        std::sort(cand.begin(), cand.end(), block_less);
+        if (score_on(cfg)) {
+            // stats on surviving candidates only, then pr-biased ranking so
+            // the max_bl break in the add loop keeps stable same-volume
+            // blocks (cap retention).
+            for (auto& b : cand) block_stats(b);
+            std::sort(cand.begin(), cand.end(),
+                      [&](const Block& a, const Block& b) { return block_less_pr(a, b, *cfg); });
+        } else {
+            std::sort(cand.begin(), cand.end(), block_less);
+        }
         frontier.clear();
         for (auto& b : cand) {
             if (all.size() >= max_bl) break;
@@ -308,8 +359,13 @@ std::vector<Block> gen_gp(const Instance& inst, size_t max_bl, double min_fr,
             frontier.push_back(all.size() - 1);
         }
     }
-    std::sort(all.begin(), all.end(), block_less);
-    for (auto& b : all) block_stats(b);
+    if (score_on(cfg)) {
+        std::sort(all.begin(), all.end(),
+                  [&](const Block& a, const Block& b) { return block_less_pr(a, b, *cfg); });
+    } else {
+        std::sort(all.begin(), all.end(), block_less);
+    }
+    for (auto& b : all) block_stats(b);   // idempotent for the scored path
     return all;
 }
 
@@ -510,9 +566,9 @@ void extend_solution(State& stmp, int max_add, int no_add, size_t ns,
             ctx.vmax_seen = std::max(ctx.vmax_seen, vc);
             double rc = score_reward(sc.placed, *cfg);
             better_s = banded_better(vc, rc, ctx.stmpbest_v, ctx.stmpbest_r,
-                                     ctx.vmax_seen, *cfg);
+                                     ctx.vmax_seen, *cfg, cfg->band);
             better_p = banded_better(vc, rc, ctx.ptmpbest_v, ctx.ptmpbest_r,
-                                     ctx.vmax_seen, *cfg);
+                                     ctx.vmax_seen, *cfg, cfg->band);
         }
         if (better_s) {
             ctx.stmpbest = stmp;
@@ -652,7 +708,8 @@ void run_stage(const Instance& inst, const std::vector<Block>& Bll,
             // is re-tested against the moving band every iteration so a
             // champion displaced by a new max volume can be replaced.
             double rc = score_reward(s.placed, *cfg);
-            if (banded_better(s.v, rc, best.v_owner, best.r_owner, best.v, *cfg)) {
+            if (banded_better(s.v, rc, best.v_owner, best.r_owner, best.v, *cfg,
+                              cfg->emit_band)) {
                 best.v_owner = s.v; best.r_owner = rc; best.placed = s.placed;
             }
         }
@@ -716,7 +773,8 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
             "usage: %s <instance> [--tlimit 600] [--min-fr 98] [--max-bl 2000]"
-            " [--min-ns 3] [--stage-split 1:2] [--scoring off|fsr|fsr-band] [--json]\n",
+            " [--min-ns 3] [--stage-split 1:2] [--scoring off|fsr|fsr-band]"
+            " [--band F] [--emit-band F] [--json]\n",
             argv[0]);
         return 1;
     }
@@ -728,6 +786,7 @@ int main(int argc, char** argv) {
     std::string scoring = "off";
     bool as_json = false;
     int dbg_effort = -1;
+    double band_arg = -1.0, emit_band_arg = -1.0;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
         auto val = [&](const char* name) -> std::string {
@@ -745,6 +804,8 @@ int main(int argc, char** argv) {
             split1 = std::stod(v.substr(0, c));
             split2 = std::stod(v.substr(c + 1));
         } else if (a == "--scoring") scoring = val("--scoring");
+        else if (a == "--band") band_arg = std::stod(val("--band"));
+        else if (a == "--emit-band") emit_band_arg = std::stod(val("--emit-band"));
         else if (a == "--debug-effort") dbg_effort = std::stoi(val("--debug-effort"));
         else if (a == "--json") as_json = true;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
@@ -757,6 +818,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: unknown --scoring %s (off|fsr|fsr-band)\n", scoring.c_str());
         return 3;
     }
+    if (band_arg >= 0.0) { cfg.band = band_arg; cfg.emit_band = band_arg; }  // compat knob
+    if (emit_band_arg >= 0.0) cfg.emit_band = emit_band_arg;                 // sweep knob
 
     Instance inst;
     try {
@@ -772,13 +835,13 @@ int main(int argc, char** argv) {
     long long it1 = 0, it2 = 0;
 
     // Stage 1: simple blocks only.
-    std::vector<stack::Block> simple = stack::gen_simple(inst, max_bl, min_fr);
+    std::vector<stack::Block> simple = stack::gen_simple(inst, max_bl, min_fr, &cfg);
     {
         double lim = tlimit * split1 / (split1 + split2);
         stack::run_stage(inst, simple, lim, min_ns, best, it1, &cfg, dbg_effort);
     }
     // Stage 2: general packing blocks (seeds + simple seeds + combinations).
-    std::vector<stack::Block> gp = stack::gen_gp(inst, max_bl, min_fr, simple);
+    std::vector<stack::Block> gp = stack::gen_gp(inst, max_bl, min_fr, simple, &cfg);
     {
         double lim = tlimit * split2 / (split1 + split2);
         stack::run_stage(inst, gp, lim, min_ns, best, it2, &cfg, dbg_effort);
