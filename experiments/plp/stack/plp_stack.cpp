@@ -28,6 +28,14 @@
 // floor-eligible candidate yet the P2-SWEEP banded emission applies verbatim.
 // Paired with --max-bl 8000 (supply side) and --band 0.010 (tighter
 // guidance, emit band stays the registered 0.03) at campaign launch.
+// GO4 (GO4_BRIEF.md, maintainer mandate "try other methods until we win",
+// cp-178) adds --archive K: the mode-2 run also records its DISTINCT
+// iteration packings (Pareto on volume/m1/m2, K=64 registered) into the
+// result JSON under "cands" -- each candidate re-validated through the
+// frozen final_validate -- so the registered post-hoc chooser can pick the
+// best-fill packing that clears BOTH floors (m1 >= 2.02, m2 <= 8.50) plus
+// C3, instead of trusting the single emitted champion. Default off: every
+// path byte-identical to the GO3 build.
 //
 // Build (macOS/Linux): g++ -O3 -std=c++17 plp_stack.cpp -o plp_stack
 #include "../gpu/plp_common.hpp"
@@ -73,6 +81,9 @@ struct ScoreCfg {
     double emit_m1_floor = 0.0; // GO3 constrained emission: emit max-volume
                                 // candidate with m1_std >= floor (0 = off;
                                 // off keeps the banded path byte-identical)
+    int archive_k = 0;          // GO4 (GO4_BRIEF): mode-2 in-run candidate
+                                // archive size (0 = off; off keeps every path
+                                // byte-identical to the GO3 build)
     int L = 0, W = 0;
     long long V = 1;
 };
@@ -685,9 +696,88 @@ double now_s() {
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// GO4 (GO4_BRIEF): in-run candidate archive. The emission path keeps exactly
+// one champion per run; the archive records every DISTINCT iteration packing
+// (dedup by full-placement hash) so the post-hoc chooser sees a frontier
+// instead of a single point. Pruning keeps the Pareto set on (volume, m1,
+// -m2) first and fills the remainder by volume desc; ties resolve
+// deterministically (m1 desc, m2 asc, insertion order). Off (K == 0) costs
+// nothing: run_stage never touches it.
+struct ArchItem {
+    long long v = 0;
+    double m1 = 0.0, m2 = 0.0, r = 0.0;
+    unsigned long long hash = 0;
+    long long seq = 0;
+    std::vector<plp::PlacedBox> placed;
+};
+
+struct Archive {
+    int K = 64;
+    int prune_at = 512;
+    long long seq = 0;
+    long long distinct_total = 0;
+    std::set<unsigned long long> seen;
+    std::vector<ArchItem> items;
+
+    static unsigned long long hash_placed(const std::vector<plp::PlacedBox>& p) {
+        unsigned long long h = 1469598103934665603ULL;  // FNV-1a 64
+        auto mix = [&h](int x) {
+            h ^= (unsigned long long)(unsigned int)x;
+            h *= 1099511628211ULL;
+        };
+        mix((int)p.size());
+        for (const auto& b : p) { mix(b.item_type); mix(b.x); mix(b.y); mix(b.z); mix(b.w); mix(b.d); mix(b.h); }
+        return h;
+    }
+
+    void consider(const std::vector<plp::PlacedBox>& placed, long long v,
+                  double m1, double m2, double r) {
+        const unsigned long long h = hash_placed(placed);
+        if (!seen.insert(h).second) return;
+        distinct_total++;
+        ArchItem it;
+        it.v = v; it.m1 = m1; it.m2 = m2; it.r = r; it.hash = h; it.seq = seq++;
+        it.placed = placed;
+        items.push_back(std::move(it));
+        if ((int)items.size() >= prune_at) prune();
+    }
+
+    void prune() {
+        std::vector<char> dom(items.size(), 0);
+        for (size_t i = 0; i < items.size(); i++) {
+            if (dom[i]) continue;
+            for (size_t j = 0; j < items.size(); j++) {
+                if (i == j) continue;
+                const ArchItem& a = items[j]; const ArchItem& b = items[i];
+                if (a.v >= b.v && a.m1 >= b.m1 && a.m2 <= b.m2 &&
+                    (a.v > b.v || a.m1 > b.m1 || a.m2 < b.m2)) { dom[i] = 1; break; }
+            }
+        }
+        std::vector<size_t> front, rest;
+        for (size_t i = 0; i < items.size(); i++) (dom[i] ? rest : front).push_back(i);
+        auto byv = [this](size_t a, size_t b) {
+            const ArchItem& x = items[a]; const ArchItem& y = items[b];
+            if (x.v != y.v) return x.v > y.v;
+            if (x.m1 != y.m1) return x.m1 > y.m1;
+            if (x.m2 != y.m2) return x.m2 < y.m2;
+            return x.seq < y.seq;
+        };
+        std::sort(front.begin(), front.end(), byv);
+        std::sort(rest.begin(), rest.end(), byv);
+        std::vector<ArchItem> out;
+        out.reserve((size_t)K);
+        for (size_t i : front) { if ((int)out.size() >= K) break; out.push_back(std::move(items[i])); }
+        for (size_t i : rest)  { if ((int)out.size() >= K) break; out.push_back(std::move(items[i])); }
+        seen.clear();
+        items = std::move(out);
+        for (const auto& it : items) seen.insert(it.hash);
+    }
+};
+
 void run_stage(const Instance& inst, const std::vector<Block>& Bll,
                double stage_limit, int min_ns, Best& best, long long& iterations,
-               const ScoreCfg* cfg = nullptr, int force_effort = -1) {
+               const ScoreCfg* cfg = nullptr, int force_effort = -1,
+               Archive* arch = nullptr) {
     double t0 = now_s();
     int effort = force_effort > 0 ? force_effort : 1;
     iterations = 0;
@@ -718,6 +808,9 @@ void run_stage(const Instance& inst, const std::vector<Block>& Bll,
             // is re-tested against the moving band every iteration so a
             // champion displaced by a new max volume can be replaced.
             double rc = score_reward(s.placed, *cfg);
+            if (arch)  // GO4: record every distinct iteration packing (no-op when off)
+                arch->consider(s.placed, s.v, plp::m1_std(s.placed),
+                               plp::m2_pct(s.placed, cfg->L, cfg->W), rc);
             if (cfg->emit_m1_floor > 0.0) {
                 // GO3 constrained emission (GO3_BRIEF bundle item 2): the
                 // champion is the highest-VOLUME floor-eligible packing
@@ -806,7 +899,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
             "usage: %s <instance> [--tlimit 600] [--min-fr 98] [--max-bl 2000]"
             " [--min-ns 3] [--stage-split 1:2] [--scoring off|fsr|fsr-band]"
-            " [--band F] [--emit-band F] [--emit-m1-floor F] [--json]\n",
+            " [--band F] [--emit-band F] [--emit-m1-floor F] [--archive K] [--json]\n",
             argv[0]);
         return 1;
     }
@@ -818,6 +911,7 @@ int main(int argc, char** argv) {
     std::string scoring = "off";
     bool as_json = false;
     int dbg_effort = -1;
+    int archive_k = 0;
     double band_arg = -1.0, emit_band_arg = -1.0, emit_m1_floor_arg = -1.0;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
@@ -839,6 +933,7 @@ int main(int argc, char** argv) {
         else if (a == "--band") band_arg = std::stod(val("--band"));
         else if (a == "--emit-band") emit_band_arg = std::stod(val("--emit-band"));
         else if (a == "--emit-m1-floor") emit_m1_floor_arg = std::stod(val("--emit-m1-floor"));
+        else if (a == "--archive") archive_k = std::stoi(val("--archive"));
         else if (a == "--debug-effort") dbg_effort = std::stoi(val("--debug-effort"));
         else if (a == "--json") as_json = true;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
@@ -854,6 +949,7 @@ int main(int argc, char** argv) {
     if (band_arg >= 0.0) { cfg.band = band_arg; cfg.emit_band = band_arg; }  // compat knob
     if (emit_band_arg >= 0.0) cfg.emit_band = emit_band_arg;                 // sweep knob
     if (emit_m1_floor_arg >= 0.0) cfg.emit_m1_floor = emit_m1_floor_arg;     // GO3 knob
+    if (archive_k > 0) cfg.archive_k = archive_k;                             // GO4 knob
 
     Instance inst;
     try {
@@ -867,18 +963,28 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     stack::Best best;
     long long it1 = 0, it2 = 0;
+    // GO4: one archive shared by both stages; active only with mode-2
+    // scoring (GO4_BRIEF mechanism; the chooser post-processes the dump).
+    stack::Archive arch;
+    const bool arch_on = cfg.archive_k > 0 && cfg.mode == 2;
+    if (arch_on) arch.K = cfg.archive_k;
+    else if (cfg.archive_k > 0)
+        std::fprintf(stderr, "[go4] --archive ignored with --scoring %s (mode-2 only)\n",
+                     scoring.c_str());
 
     // Stage 1: simple blocks only.
     std::vector<stack::Block> simple = stack::gen_simple(inst, max_bl, min_fr, &cfg);
     {
         double lim = tlimit * split1 / (split1 + split2);
-        stack::run_stage(inst, simple, lim, min_ns, best, it1, &cfg, dbg_effort);
+        stack::run_stage(inst, simple, lim, min_ns, best, it1, &cfg, dbg_effort,
+                         arch_on ? &arch : nullptr);
     }
     // Stage 2: general packing blocks (seeds + simple seeds + combinations).
     std::vector<stack::Block> gp = stack::gen_gp(inst, max_bl, min_fr, simple, &cfg);
     {
         double lim = tlimit * split2 / (split1 + split2);
-        stack::run_stage(inst, gp, lim, min_ns, best, it2, &cfg, dbg_effort);
+        stack::run_stage(inst, gp, lim, min_ns, best, it2, &cfg, dbg_effort,
+                         arch_on ? &arch : nullptr);
     }
     double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
@@ -894,8 +1000,7 @@ int main(int argc, char** argv) {
 
     RunResult r;
     // Deterministic output order.
-    std::vector<PlacedBox> placed = best.placed;
-    std::sort(placed.begin(), placed.end(), [](const PlacedBox& a, const PlacedBox& b) {
+    auto placed_cmp = [](const PlacedBox& a, const PlacedBox& b) {
         if (a.z != b.z) return a.z < b.z;
         if (a.y != b.y) return a.y < b.y;
         if (a.x != b.x) return a.x < b.x;
@@ -903,7 +1008,9 @@ int main(int argc, char** argv) {
         if (a.w != b.w) return a.w < b.w;
         if (a.d != b.d) return a.d < b.d;
         return a.h < b.h;
-    });
+    };
+    std::vector<PlacedBox> placed = best.placed;
+    std::sort(placed.begin(), placed.end(), placed_cmp);
     for (const auto& b : placed)
         r.placements.push_back({b.item_type, b.x, b.y, b.z, b.w, b.d, b.h});
     r.n_boxes = (int)placed.size();
@@ -923,6 +1030,48 @@ int main(int argc, char** argv) {
                  inst_path.c_str(), r.n_boxes, fill, r.m1, r.m2,
                  (long long)r.n_passes, el, simple.size(), gp.size(), scoring.c_str());
 
-    if (as_json) std::printf("%s\n", to_json(r).c_str());
+    std::string out_js = to_json(r);
+    if (arch_on) {
+        // GO4 dump: deterministic order, frozen re-check per candidate; an
+        // invalid archived packing is dropped and counted (never emitted).
+        std::sort(arch.items.begin(), arch.items.end(),
+                  [](const stack::ArchItem& x, const stack::ArchItem& y) {
+                      if (x.v != y.v) return x.v > y.v;
+                      if (x.m1 != y.m1) return x.m1 > y.m1;
+                      if (x.m2 != y.m2) return x.m2 < y.m2;
+                      return x.seq < y.seq;
+                  });
+        std::ostringstream c;
+        int cands_valid = 0, cands_dropped = 0;
+        c << ", \"archive_distinct\": " << arch.distinct_total << ", \"cands\": [";
+        for (const auto& it : arch.items) {
+            if (!stack::final_validate(it.placed, inst.L, inst.W, inst.H)) {
+                cands_dropped++;
+                continue;
+            }
+            std::vector<PlacedBox> sp = it.placed;
+            std::sort(sp.begin(), sp.end(), placed_cmp);
+            if (cands_valid) c << ", ";
+            c << "{\"v\": " << it.v
+              << ", \"m1\": " << py_repr(it.m1)
+              << ", \"m2\": " << py_repr(it.m2)
+              << ", \"reward\": " << py_repr(it.r)
+              << ", \"placements\": [";
+            for (size_t i = 0; i < sp.size(); i++) {
+                const auto& b = sp[i];
+                if (i) c << ", ";
+                c << "[" << b.item_type << ", " << b.x << ", " << b.y << ", " << b.z
+                  << ", " << b.w << ", " << b.d << ", " << b.h << "]";
+            }
+            c << "]}";
+            cands_valid++;
+        }
+        c << "]";
+        out_js.insert(out_js.size() - 1, c.str());  // before the closing brace
+        std::fprintf(stderr, "[go4] %s archive distinct=%lld valid=%d dropped=%d\n",
+                     inst_path.c_str(), (long long)arch.distinct_total,
+                     cands_valid, cands_dropped);
+    }
+    if (as_json) std::printf("%s\n", out_js.c_str());
     return 0;
 }
