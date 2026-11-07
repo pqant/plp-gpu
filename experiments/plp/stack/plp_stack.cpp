@@ -22,6 +22,12 @@
 // guidance band stays frozen at the registered 0.015; --band sets both.
 // The scored block-generation path also gains pr-biased cap retention
 // (block_less_pr) so volume truncation keeps stability-diverse blocks.
+// GO3 (GO3_BRIEF.md, maintainer-approved bundle cp-177) adds --emit-m1-floor:
+// constrained champion emission -- the run_stage mode-2 champion becomes the
+// highest-volume iteration packing with m1_std >= floor; with no
+// floor-eligible candidate yet the P2-SWEEP banded emission applies verbatim.
+// Paired with --max-bl 8000 (supply side) and --band 0.010 (tighter
+// guidance, emit band stays the registered 0.03) at campaign launch.
 //
 // Build (macOS/Linux): g++ -O3 -std=c++17 plp_stack.cpp -o plp_stack
 #include "../gpu/plp_common.hpp"
@@ -64,6 +70,9 @@ struct ScoreCfg {
     double w1 = 160.0, w2 = 200.0;
     double band = 0.015;        // guidance band (frozen decoder dose; P2-SWEEP lock)
     double emit_band = 0.015;   // champion-emission band (P2-SWEEP sweep knob)
+    double emit_m1_floor = 0.0; // GO3 constrained emission: emit max-volume
+                                // candidate with m1_std >= floor (0 = off;
+                                // off keeps the banded path byte-identical)
     int L = 0, W = 0;
     long long V = 1;
 };
@@ -667,6 +676,7 @@ struct Best {
     long long v = -1;          // max volume ever seen (band reference)
     long long v_owner = -1;    // volume of the emitted packing
     double r_owner = -1.0;     // reward of the emitted packing (mode-1/2 champion)
+    double m1_owner = 0.0;     // m1 of the emitted packing (GO3 floor test; 0 = ineligible)
     std::vector<plp::PlacedBox> placed;
 };
 
@@ -708,8 +718,30 @@ void run_stage(const Instance& inst, const std::vector<Block>& Bll,
             // is re-tested against the moving band every iteration so a
             // champion displaced by a new max volume can be replaced.
             double rc = score_reward(s.placed, *cfg);
-            if (banded_better(s.v, rc, best.v_owner, best.r_owner, best.v, *cfg,
-                              cfg->emit_band)) {
+            if (cfg->emit_m1_floor > 0.0) {
+                // GO3 constrained emission (GO3_BRIEF bundle item 2): the
+                // champion is the highest-VOLUME floor-eligible packing
+                // (m1_std >= emit_m1_floor); volume is the objective among
+                // eligibles, reward only breaks exact-volume ties. While NO
+                // candidate has reached the floor the registered banded
+                // emission applies verbatim (fallback), so an unreachable
+                // floor degrades to the P2-SWEEP behaviour, never to a
+                // worse packing. Strict comparisons; ties keep the earliest.
+                const double m1c = plp::m1_std(s.placed);
+                const bool okc = m1c >= cfg->emit_m1_floor;
+                const bool okch = best.m1_owner >= cfg->emit_m1_floor;
+                if (okc && (!okch || s.v > best.v_owner ||
+                            (s.v == best.v_owner && rc > best.r_owner))) {
+                    best.v_owner = s.v; best.r_owner = rc; best.placed = s.placed;
+                    best.m1_owner = m1c;
+                } else if (!okc && !okch &&
+                           banded_better(s.v, rc, best.v_owner, best.r_owner,
+                                         best.v, *cfg, cfg->emit_band)) {
+                    best.v_owner = s.v; best.r_owner = rc; best.placed = s.placed;
+                    best.m1_owner = m1c;
+                }
+            } else if (banded_better(s.v, rc, best.v_owner, best.r_owner, best.v, *cfg,
+                                     cfg->emit_band)) {
                 best.v_owner = s.v; best.r_owner = rc; best.placed = s.placed;
             }
         }
@@ -774,7 +806,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
             "usage: %s <instance> [--tlimit 600] [--min-fr 98] [--max-bl 2000]"
             " [--min-ns 3] [--stage-split 1:2] [--scoring off|fsr|fsr-band]"
-            " [--band F] [--emit-band F] [--json]\n",
+            " [--band F] [--emit-band F] [--emit-m1-floor F] [--json]\n",
             argv[0]);
         return 1;
     }
@@ -786,7 +818,7 @@ int main(int argc, char** argv) {
     std::string scoring = "off";
     bool as_json = false;
     int dbg_effort = -1;
-    double band_arg = -1.0, emit_band_arg = -1.0;
+    double band_arg = -1.0, emit_band_arg = -1.0, emit_m1_floor_arg = -1.0;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
         auto val = [&](const char* name) -> std::string {
@@ -806,6 +838,7 @@ int main(int argc, char** argv) {
         } else if (a == "--scoring") scoring = val("--scoring");
         else if (a == "--band") band_arg = std::stod(val("--band"));
         else if (a == "--emit-band") emit_band_arg = std::stod(val("--emit-band"));
+        else if (a == "--emit-m1-floor") emit_m1_floor_arg = std::stod(val("--emit-m1-floor"));
         else if (a == "--debug-effort") dbg_effort = std::stoi(val("--debug-effort"));
         else if (a == "--json") as_json = true;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
@@ -820,6 +853,7 @@ int main(int argc, char** argv) {
     }
     if (band_arg >= 0.0) { cfg.band = band_arg; cfg.emit_band = band_arg; }  // compat knob
     if (emit_band_arg >= 0.0) cfg.emit_band = emit_band_arg;                 // sweep knob
+    if (emit_m1_floor_arg >= 0.0) cfg.emit_m1_floor = emit_m1_floor_arg;     // GO3 knob
 
     Instance inst;
     try {

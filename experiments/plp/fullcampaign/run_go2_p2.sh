@@ -6,14 +6,20 @@
 # pre-registered --tlimit 600 per-instance cap and --scoring <variant>.
 # P2-SWEEP (cp-176): EMIT_BAND env adds --emit-band F (champion-emission
 # band only; guidance band stays frozen at the registered 0.015).
-# Pilot: COUNT=10 DIR=<pilot dir>. Campaign: defaults (COUNT=100, DIR=GO2_p2).
+# GO3 (cp-177, GO3_BRIEF.md): MAX_BL env (--max-bl, default 2000 = prior
+# behaviour), GUID_BAND env (--band F; --emit-band afterwards still wins for
+# the emission band), EMIT_M1_FLOOR env (--emit-m1-floor F, constrained
+# emission 0 = off). Pilot: COUNT=10 DIR=<pilot dir>. Campaign: defaults (COUNT=100, DIR=GO2_p2).
 # Pool 10, md5 pre+post lock, resume-safe (non-empty JSON skipped).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"        # experiments/plp
 BIN="$ROOT/stack/plp_stack"
-MD5_WANT=00736b62cf68bcd4aa0f6a14b4faa84e      # build with P2-SWEEP (cap-retention pr-bias + --emit-band)
+MD5_WANT=ad9e30f1fbdef9b3c9de5ee503e30b89      # build with GO3 (--emit-m1-floor constrained emission; defaults byte-identical to P2-SWEEP)
 SCORING="${SCORING:?SCORING required: fsr|fsr-band}"
 EMIT_BAND="${EMIT_BAND:-}"                      # "" = binary default (both bands 0.015)
+MAX_BL="${MAX_BL:-2000}"                        # GO3: block-list cap (8000 in the GO3 bundle)
+GUID_BAND="${GUID_BAND:-}"                      # GO3: "" = binary default 0.015 guidance band
+EMIT_M1_FLOOR="${EMIT_M1_FLOOR:-}"              # GO3: "" = off; 2.02 = constrained emission
 TLIMIT="${TLIMIT:-600}"
 POOL="${POOL:-10}"
 COUNT="${COUNT:-100}"
@@ -38,19 +44,17 @@ run_one() {
   name="$(basename "$f" .txt)"
   out="$dir/$name.json"
   [ -s "$out" ] && return 0
-  if [ -n "$emit" ]; then
-    if "$BIN" "$f" --tlimit "$tlim" --json --scoring "$scoring" --emit-band "$emit" > "$out" 2>>"$LOG"; then
-      return 0
-    fi
-  else
-    if "$BIN" "$f" --tlimit "$tlim" --json --scoring "$scoring" > "$out" 2>>"$LOG"; then
-      return 0
-    fi
+  local -a cmd=("$BIN" "$f" --tlimit "$tlim" --json --scoring "$scoring" --max-bl "$MAX_BL")
+  [ -n "$emit" ] && cmd+=(--emit-band "$emit")
+  [ -n "$GUID_BAND" ] && cmd+=(--band "$GUID_BAND")
+  [ -n "$EMIT_M1_FLOOR" ] && cmd+=(--emit-m1-floor "$EMIT_M1_FLOOR")
+  if "${cmd[@]}" > "$out" 2>>"$LOG"; then
+    return 0
   fi
   log "FAIL $name (exit $?) -- removing partial $out"
   rm -f "$out"
 }
-export BIN LOG
+export BIN LOG MAX_BL GUID_BAND EMIT_M1_FLOOR
 export -f run_one log
 
 LIST="/tmp/go2_p2_BR1_${COUNT}.list"
@@ -64,7 +68,7 @@ N=$(wc -l < "$LIST" | tr -d ' ')
 log "GO2_p2 set: $N files (expect $COUNT)"
 if [ "$N" != "$COUNT" ]; then log "ABORT GO2_p2 set wrong size"; exit 1; fi
 
-log "=== GO2 P2 start (scoring=$SCORING emit_band=${EMIT_BAND:-default} tlimit=$TLIMIT pool=$POOL count=$COUNT dir=$DIR) ==="
+log "=== GO2 P2 start (scoring=$SCORING emit_band=${EMIT_BAND:-default} max_bl=$MAX_BL guid_band=${GUID_BAND:-default} emit_m1_floor=${EMIT_M1_FLOOR:-off} tlimit=$TLIMIT pool=$POOL count=$COUNT dir=$DIR) ==="
 # shellcheck disable=SC2016
 xargs -P "$POOL" -I{} bash -c \
   'run_one "$1" "$2" "$3" "$4" "$5"' _ {} "$DIR" "$TLIMIT" "$SCORING" "$EMIT_BAND" < "$LIST" 2>>"$LOG" || log "xargs rc $?"
