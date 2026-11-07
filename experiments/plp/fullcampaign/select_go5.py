@@ -66,6 +66,27 @@ for _i, _a in enumerate(ARMS):
     ARM_ORDER_GO8["%s-champ" % _a] = 2 * len(GO8_ARMS) + 2 * _i + 1
 for _j, _a in enumerate(("go4", "sweep", "p2", "p1", "go3")):
     ARM_ORDER_GO8[_a] = 2 * len(GO8_ARMS) + 2 * len(ARMS) + _j
+# GO9 additive extension (GO9_BRIEF cp-182): with --go9 the 12 frozen
+# generation-side support-constraint arms E01..E12 join FIRST, then the GO8
+# grid arms, then A1..A6, then the closed archives. Without the flag every
+# GO5/GO8 mapping stays verbatim.
+GO9_ARMS = ("E01", "E02", "E03", "E04", "E05", "E06",
+            "E07", "E08", "E09", "E10", "E11", "E12")
+ARM_ORDER_GO9 = {}
+for _i, _a in enumerate(GO9_ARMS):
+    ARM_ORDER_GO9["%s-cands" % _a] = 2 * _i
+    ARM_ORDER_GO9["%s-champ" % _a] = 2 * _i + 1
+_off = 2 * len(GO9_ARMS)
+for _i, _a in enumerate(GO8_ARMS):
+    ARM_ORDER_GO9["%s-cands" % _a] = _off + 2 * _i
+    ARM_ORDER_GO9["%s-champ" % _a] = _off + 2 * _i + 1
+_off += 2 * len(GO8_ARMS)
+for _i, _a in enumerate(ARMS):
+    ARM_ORDER_GO9["%s-cands" % _a] = _off + 2 * _i
+    ARM_ORDER_GO9["%s-champ" % _a] = _off + 2 * _i + 1
+_off += 2 * len(ARMS)
+for _j, _a in enumerate(("go4", "sweep", "p2", "p1", "go3")):
+    ARM_ORDER_GO9[_a] = _off + _j
 GO4_DIRS = ("results_guide/GO4_campaign", "results_guide/GO4_pilot")
 
 
@@ -116,8 +137,19 @@ def main():
     ap.add_argument("--go8", action="store_true",
                     help="add the 12 frozen GO8 grid arms to the pool "
                          "(GO8_BRIEF cp-181); GO5 behaviour unchanged without")
+    ap.add_argument("--go9", action="store_true",
+                    help="add the 12 frozen GO9 support-constraint arms "
+                         "E01..E12 to the pool, implies --go8 (GO9_BRIEF "
+                         "cp-182); GO5/GO8 behaviour unchanged without")
     args = ap.parse_args()
-    order_map = ARM_ORDER_GO8 if args.go8 else ARM_ORDER
+    if args.go9:
+        args.go8 = True
+    if args.go9:
+        order_map = ARM_ORDER_GO9
+    elif args.go8:
+        order_map = ARM_ORDER_GO8
+    else:
+        order_map = ARM_ORDER
 
     rows = []
     for n in range(1, args.count + 1):
@@ -125,6 +157,20 @@ def main():
         L, W, H = read_container(name, [INST])
         V = L * W * H
         pool = []
+        if args.go9:
+            for arm in GO9_ARMS:
+                gpath = os.path.join(BASE, "results_guide",
+                                     "GO9_%s_%s" % (args.stage, arm), name + ".json")
+                if not os.path.isfile(gpath):
+                    print("MISSING GO9 result %s" % gpath)
+                    sys.exit(2)
+                d = json.load(open(gpath))
+                for i, x in enumerate(d.get("cands", [])):
+                    pool.append({"fill": 100.0 * x["v"] / V, "m1": x["m1"],
+                                 "m2": x["m2"], "placements": x["placements"],
+                                 "arm": "%s-cands" % arm, "seq": i,
+                                 "c3": c3_violations(x["placements"])})
+                pool.append(champ_cand(d, V, "%s-champ" % arm))
         if args.go8:
             for arm in GO8_ARMS:
                 gpath = os.path.join(BASE, "results_guide",
