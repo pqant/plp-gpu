@@ -52,6 +52,20 @@ SRC_ARMS = {"sweep": "results_guide/GO2_p2_sweep",
             "p2": "results_guide/GO2_p2",
             "p1": "results_guide/GO2_p1",
             "go3": "results_guide/GO3_pilot"}
+# GO8 additive extension (GO8_BRIEF cp-181): with --go8 the 12 frozen grid
+# arms join the pool FIRST (arm order C01..C12, then A1..A6, then the
+# closed archives); without the flag every GO5 mapping stays verbatim.
+GO8_ARMS = ("C01", "C02", "C03", "C04", "C05", "C06",
+            "C07", "C08", "C09", "C10", "C11", "C12")
+ARM_ORDER_GO8 = {}
+for _i, _a in enumerate(GO8_ARMS):
+    ARM_ORDER_GO8["%s-cands" % _a] = 2 * _i
+    ARM_ORDER_GO8["%s-champ" % _a] = 2 * _i + 1
+for _i, _a in enumerate(ARMS):
+    ARM_ORDER_GO8["%s-cands" % _a] = 2 * len(GO8_ARMS) + 2 * _i
+    ARM_ORDER_GO8["%s-champ" % _a] = 2 * len(GO8_ARMS) + 2 * _i + 1
+for _j, _a in enumerate(("go4", "sweep", "p2", "p1", "go3")):
+    ARM_ORDER_GO8[_a] = 2 * len(GO8_ARMS) + 2 * len(ARMS) + _j
 GO4_DIRS = ("results_guide/GO4_campaign", "results_guide/GO4_pilot")
 
 
@@ -99,7 +113,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", required=True, choices=("pilot", "campaign"))
     ap.add_argument("--count", type=int, required=True)
+    ap.add_argument("--go8", action="store_true",
+                    help="add the 12 frozen GO8 grid arms to the pool "
+                         "(GO8_BRIEF cp-181); GO5 behaviour unchanged without")
     args = ap.parse_args()
+    order_map = ARM_ORDER_GO8 if args.go8 else ARM_ORDER
 
     rows = []
     for n in range(1, args.count + 1):
@@ -107,6 +125,20 @@ def main():
         L, W, H = read_container(name, [INST])
         V = L * W * H
         pool = []
+        if args.go8:
+            for arm in GO8_ARMS:
+                gpath = os.path.join(BASE, "results_guide",
+                                     "GO8_%s_%s" % (args.stage, arm), name + ".json")
+                if not os.path.isfile(gpath):
+                    print("MISSING GO8 result %s" % gpath)
+                    sys.exit(2)
+                d = json.load(open(gpath))
+                for i, x in enumerate(d.get("cands", [])):
+                    pool.append({"fill": 100.0 * x["v"] / V, "m1": x["m1"],
+                                 "m2": x["m2"], "placements": x["placements"],
+                                 "arm": "%s-cands" % arm, "seq": i,
+                                 "c3": c3_violations(x["placements"])})
+                pool.append(champ_cand(d, V, "%s-champ" % arm))
         for arm in ARMS:
             gpath = os.path.join(BASE, "results_guide",
                                  "GO5_%s_%s" % (args.stage, arm), name + ".json")
@@ -129,7 +161,7 @@ def main():
                 pool.append(champ_cand(json.load(open(p)), V, arm))
         elig = [c for c in pool if eligible(c)]
         elig.sort(key=lambda c: (-c["fill"], -c["m1"], c["m2"],
-                                 ARM_ORDER[c["arm"]], c["seq"]))
+                                 order_map[c["arm"]], c["seq"]))
         fb = next(c for c in pool if c["arm"] == "sweep")  # registered fallback
         sel = elig[0] if elig else fb
         rows.append({"inst": name, "src": sel["arm"] if elig else "fallback(sweep)",
