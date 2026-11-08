@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# cp-183 program GO10 generation-side support-constraint grid (GO10_BRIEF.md,
-# family ladder step 6 under the maintainer no-stop directive 2026-11-07):
-# twelve frozen arms E01..E12 per instance on the LOCKED GO4 binary (no C++
-# change). NEVER-SWEPT levers: --min-ns (block-assembly supporter minimum)
-# and --min-fr below 96 are swept on top of the GO3 C01 base; the frozen
-# GO5 dual-floor selector is extended additively over GO10  union  GO8  union  GO5  union 
-# closed historical archives. Single round per family, never a re-roll.
+# cp-183 program GO10 last single-knob axes grid (GO10_BRIEF.md,
+# family ladder step 7 under the maintainer no-stop directive 2026-11-07):
+# twelve frozen arms F01..F12 per instance on the LOCKED GO4 binary (no C++
+# change). NEVER-SWEPT levers: --debug-effort frozen ladder {4,8,16,64}
+# (the default doubling ladder never measured), --stage-split {1:1,2:1,3:1},
+# --archive {128,256}, plus cross-combos F10..F12; the frozen
+# GO5 dual-floor selector is extended additively over GO10  union  GO9  union  GO8  union 
+# GO5  union  closed historical archives. Single round per family, never a re-roll.
 #
 # G1 grid-pilot continue gate: mean best-fill >= 93.0 AND >= 8/10 eligible.
 # G2 campaign gate: mean fill >= 92.5 AND mean m1 >= 2.02 AND mean m2 <= 8.50
@@ -14,12 +15,12 @@
 # FROZEN arm table (GO10_BRIEF scope lock; BASE = C01 verbatim:
 # --scoring fsr-band --max-bl 8000 --band 0.010 --emit-band 0.03
 # --emit-m1-floor 2.02 --archive 64; binary defaults min_fr 98 min_ns 3):
-#   E01 min-ns 4                    E02 min-ns 5
-#   E03 min-ns 4 min-fr 96          E04 min-ns 5 min-fr 96
-#   E05 min-ns 4 min-fr 93          E06 min-fr 93 (no ns change)
-#   E07 min-ns 6                    E08 min-ns 4 + stage-split 1:3
-#   E09 min-ns 4 + archive 128      E10 min-ns 4 + max-bl 16000
-#   E11 min-ns 4 + band 0.005       E12 min-fr 90 (pure loose-fr)
+#   F01 debug-effort 4              F02 debug-effort 8
+#   F03 debug-effort 16             F04 debug-effort 64
+#   F05 stage-split 1:1             F06 stage-split 2:1
+#   F07 stage-split 3:1             F08 archive 128
+#   F09 archive 256                 F10 debug-effort 16 + stage-split 1:3
+#   F11 debug-effort 8 + arch 128   F12 debug-effort 64 + min-fr 90
 #
 # Launch: STAGE=pilot COUNT=10 (BR1_001..010, dirs GO10_pilot_<arm>) or
 # STAGE=campaign COUNT=100 (dirs GO10_campaign_<arm>). Arms sequential,
