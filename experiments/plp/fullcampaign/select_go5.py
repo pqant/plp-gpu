@@ -112,6 +112,17 @@ for _i, _a in enumerate(ARMS):
 _off += 2 * len(ARMS)
 for _j, _a in enumerate(("go4", "sweep", "p2", "p1", "go3")):
     ARM_ORDER_GO10[_a] = _off + _j
+# GO13 additive extension (GO13_DESIGN.md cp-183): with --go13 the K=60
+# frozen multi-start draws join the pool AFTER every existing mapping (the
+# design locks "E/C/A order preserved, then GO13 rows by (seed, draw
+# index)"; single seed 13 -> draw index order). Without the flag every
+# GO5/GO8/GO9/GO10 mapping stays verbatim.
+GO13_K = 60
+ARM_ORDER_GO13 = dict(ARM_ORDER_GO10)
+_off13 = max(ARM_ORDER_GO13.values()) + 1
+for _i in range(GO13_K):
+    ARM_ORDER_GO13["go13-d%03d-cands" % _i] = _off13 + 2 * _i
+    ARM_ORDER_GO13["go13-d%03d-champ" % _i] = _off13 + 2 * _i + 1
 GO4_DIRS = ("results_guide/GO4_campaign", "results_guide/GO4_pilot")
 
 
@@ -170,12 +181,21 @@ def main():
                     help="add the 12 frozen GO10 single-knob arms F01..F12 "
                          "to the pool, implies --go9 (GO10_BRIEF cp-183); "
                          "GO5/GO8/GO9 behaviour unchanged without")
+    ap.add_argument("--go13", action="store_true",
+                    help="add the K=60 frozen GO13 multi-start draws to the "
+                         "pool AFTER all existing arms, implies --go10 "
+                         "(GO13_DESIGN.md cp-183); GO5/GO8/GO9/GO10 "
+                         "behaviour unchanged without")
     args = ap.parse_args()
+    if args.go13:
+        args.go10 = True
     if args.go10:
         args.go9 = True
     if args.go9:
         args.go8 = True
-    if args.go10:
+    if args.go13:
+        order_map = ARM_ORDER_GO13
+    elif args.go10:
         order_map = ARM_ORDER_GO10
     elif args.go9:
         order_map = ARM_ORDER_GO9
@@ -252,6 +272,21 @@ def main():
             p = os.path.join(BASE, SRC_ARMS[arm], name + ".json")
             if os.path.isfile(p):
                 pool.append(champ_cand(json.load(open(p)), V, arm))
+        if args.go13:
+            for idx in range(GO13_K):
+                gpath = os.path.join(BASE, "results_guide",
+                                     "GO13_%s" % args.stage, name,
+                                     "draw%03d.json" % idx)
+                if not os.path.isfile(gpath):
+                    print("MISSING GO13 result %s" % gpath)
+                    sys.exit(2)
+                d = json.load(open(gpath))
+                for i, x in enumerate(d.get("cands", [])):
+                    pool.append({"fill": 100.0 * x["v"] / V, "m1": x["m1"],
+                                 "m2": x["m2"], "placements": x["placements"],
+                                 "arm": "go13-d%03d-cands" % idx, "seq": i,
+                                 "c3": c3_violations(x["placements"])})
+                pool.append(champ_cand(d, V, "go13-d%03d-champ" % idx))
         elig = [c for c in pool if eligible(c)]
         elig.sort(key=lambda c: (-c["fill"], -c["m1"], c["m2"],
                                  order_map[c["arm"]], c["seq"]))
