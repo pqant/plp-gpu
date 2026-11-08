@@ -81,6 +81,7 @@ def main():
             m.NewIntervalVar(y, dy, y + dy, "fy%d" % k),
             m.NewIntervalVar(z, dz, z + dz, "fz%d" % k), None))
     vols = []
+    opt_refs = []  # (tid, dx, dy, dz, lit, x, y, z) per orientation option
     for i, (tid, opts) in enumerate(residual):
         use = m.NewBoolVar("u%d" % i)
         chosen = None
@@ -90,6 +91,7 @@ def main():
             x = m.NewIntVar(0, L - dx, "x%d_%d" % (i, j))
             y = m.NewIntVar(0, W - dy, "y%d_%d" % (i, j))
             z = m.NewIntVar(0, H - dz, "z%d_%d" % (i, j))
+            opt_refs.append((tid - 1, dx, dy, dz, lit, x, y, z))
             k = len(boxes)
             boxes.append((
                 m.NewOptionalIntervalVar(x, dx, x + dx, lit, "ix%d_%d" % (i, j)),
@@ -142,6 +144,15 @@ def main():
         "champ_fill": round(100.0 * champ_vol / V, 2),
         "ub_fill": round(100.0 * (champ_vol + extra) / V, 2),
     }
+    # --dump: export chosen residual placements [type-1, x, y, z, dx, dy, dz]
+    # so support can be re-checked offline (GO12 turn registered cp-183).
+    if "--dump" in sys.argv and st in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        added = []
+        for (t, dx, dy, dz, lit, x, y, z) in opt_refs:
+            if solver.Value(lit):
+                added.append([t, int(solver.Value(x)), int(solver.Value(y)),
+                              int(solver.Value(z)), dx, dy, dz])
+        out["added"] = added
     print(json.dumps(out))
 
 
