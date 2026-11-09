@@ -40,12 +40,21 @@ def main():
         files = sorted(glob.glob(os.path.join(res, cls, "*.json")))
         fills, m1s, m2s, c3 = [], [], [], 0
         for p in files:
+            # In-flight instances exist as 0-byte placeholders while the
+            # binary writes them (POOL workers); skip until complete JSON.
+            if os.path.getsize(p) < 2:
+                continue
             name = os.path.basename(p)[:-5]
             dims = read_container(name, [INST_DIR])
             if dims is None:
                 print(f"!! missing instance file {name}", file=sys.stderr)
                 continue
-            dd = json.load(open(p))
+            try:
+                dd = json.load(open(p))
+            except json.JSONDecodeError:
+                print(f"!! partial json (retry next pull): {name}",
+                      file=sys.stderr)
+                continue
             r = (dd.get("rows") or [dd])[0]
             if "volume_cm3" not in r:
                 continue
@@ -54,7 +63,7 @@ def main():
             m2s.append(r.get("m2", 0.0))
             c3 += c3_violations(dd["placements"])
         idx = ci - 1
-        row = [cls, str(len(files))]
+        row = [cls, str(len(fills))]
         if fills:
             mf, mm, mn = (sum(fills) / len(fills), sum(m1s) / len(m1s),
                           sum(m2s) / len(m2s))
