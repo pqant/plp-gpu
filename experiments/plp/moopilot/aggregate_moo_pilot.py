@@ -2,15 +2,19 @@
 """Aggregate the epsilon-constraint floor pilot vs published peers and the
 paired BR27 baseline (cp-204, MOOPILOT_BRIEF.md).
 
-Per (class, floor) cell over the first 20 instances: n, mean fill, M1, M2,
-C3 violations (frozen select_go4 predicate, TAU = 0.5), fill rank among
-methods with published fill, M1 rank among methods with published M1
-(HIGHER M1 = better; support-count metric), paired deltas vs the BR27 rows
-on the SAME 20 instance files, and the WIN flag: mean fill strictly above
-both class-matched HB_BGM2003 and GRASP_MO AND mean M1 >= 1.14 (above every
-published non-HBal peer M1). Peers from the committed Ramos 2015 scan
-(corpus_scan_2026-11-08/pb_class_table.json). Prints ONE markdown table
-(single-table rule). Usage: python aggregate_moo_pilot.py [RESULTS_DIR]
+Layout (cp-205, maintainer terminal-readability directive): ONE horizontal
+markdown table - rows are methods (six published peers + our pilot cells +
+fixed BR1 reference rows), columns are metrics (n, fill, M1, M2, C3, WIN).
+Wide 20-column layouts are banned (they wrap unreadably in the terminal).
+Per (class, floor) cell over the first 20 instances: n (starred while
+incomplete < 20), mean fill/M1/M2, C3 violations (frozen select_go4
+predicate, TAU = 0.5), WIN flag: mean fill strictly above both class-matched
+HB_BGM2003 and GRASP_MO and mean M1 >= 1.14. Our cells carry the class
+leader's square on fill/M1 (none when we lead that metric); peers print
+published values as-is (GAGB/HE publish no M1; no peer publishes M2/C3).
+Peers from the committed Ramos 2015 scan
+(corpus_scan_2026-11-08/pb_class_table.json). Usage:
+python aggregate_moo_pilot.py [RESULTS_DIR]
 """
 import glob
 import json
@@ -26,8 +30,13 @@ from select_go4 import c3_violations  # noqa: E402
 
 PB = json.load(open(os.path.join(PLP, "fullcampaign", "corpus_scan_2026-11-08",
                                  "pb_class_table.json")))
+PEERS = ("HB_BGM2003", "GRASP_MO", "HBal", "HBR", "GAGB", "HE")  # row order
+PEER_LABEL = {"HBal": "HBal", "HBR": "HBR", "GAGB": "GAGB", "HE": "HE",
+              "HB_BGM2003": "BGM2003", "GRASP_MO": "GRASP_MO"}
+SQUARE = {"HBal": "🟦", "HBR": "🟨", "GAGB": "🟪", "HE": "🟧",
+          "HB_BGM2003": "🟫", "GRASP_MO": "🟩"}
 FILL_PEERS = ("HBal", "HBR", "GAGB", "HE", "HB_BGM2003", "GRASP_MO")
-M1_PEERS = ("HBal", "HBR", "HB_BGM2003", "GRASP_MO")  # GAGB/HE publish no M1
+M1_PEER_KEYS = ("HBal", "HBR", "HB_BGM2003", "GRASP_MO")  # GAGB/HE publish no M1
 TAU = {"BR1": "2.02", "BR2": "2.22", "BR3": "2.20", "BR4": "2.10",
        "BR5": "2.09", "BR6": "2.04", "BR7": "1.92"}
 # Committed BR1 measured rows (GO2_BRIEF.md P1 and P2-SWEEP verdicts,
@@ -38,6 +47,26 @@ BR1_REF = [
 ]
 BR27_DIR = os.path.join(PLP, "br27", "results_br27")
 INST_DIR = os.path.join(PLP, "data", "instances_full")
+
+
+def pval(d, peer, idx):
+    v = (d or {}).get(peer)
+    if not v or idx >= len(v):
+        return None
+    s = v[idx]
+    if s in (None, "-"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def pstr(d, peer, idx):
+    v = (d or {}).get(peer)
+    if not v or idx >= len(v) or v[idx] in (None, "-"):
+        return "-"
+    return str(v[idx])
 
 
 def load_cell(cdir):
@@ -88,59 +117,73 @@ def load_br27_paired(cls, names):
 
 def main():
     res = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "results_moop")
-    hdr = ["Class", "Floor", "n", "fill", "M1", "M2", "C3", "r_fill", "r_M1",
-           "vs BGM", "vs GRASP", "d_fill/BR27", "d_M1/BR27", "WIN"]
-    lines = ["| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
+    lines = ["| CLASS | Row | n | fill | M1 | M2 | C3 | WIN |",
+             "|" + "---|" * 8]
+    wins = 0
     for ci in range(1, 8):
         cls = f"BR{ci}"
         idx = ci - 1
-        bgm = float(PB["fill"]["HB_BGM2003"][idx])
-        grasp = float(PB["fill"]["GRASP_MO"][idx])
-        peer_fills = [float(PB["fill"][k][idx]) for k in FILL_PEERS
-                      if PB["fill"].get(k, [None] * 6)[idx] not in (None, "-")]
-        peer_m1s = [float(PB["M1"][k][idx]) for k in M1_PEERS
-                    if PB.get("M1", {}).get(k, [None] * 6)[idx] not in (None, "-")]
+        best_f = max((v for v in (pval(PB["fill"], p, idx) for p in FILL_PEERS)
+                      if v is not None), default=None)
+        best_m = max((v for v in (pval(PB["M1"], p, idx) for p in M1_PEER_KEYS)
+                      if v is not None), default=None)
+        lead_f = next((p for p in FILL_PEERS
+                       if pval(PB["fill"], p, idx) == best_f), None)
+        lead_m = next((p for p in M1_PEER_KEYS
+                       if pval(PB["M1"], p, idx) == best_m), None)
+        bgm = pval(PB["fill"], "HB_BGM2003", idx) or 0.0
+        grasp = pval(PB["fill"], "GRASP_MO", idx) or 0.0
+        for p in PEERS:
+            lines.append(f"| {cls} | {PEER_LABEL[p]} | - | "
+                         f"{pstr(PB['fill'], p, idx)} | "
+                         f"{pstr(PB.get('M1'), p, idx)} | - | - | - |")
         for floor in ("1.5", "1.7", "1.9", TAU[cls]):
             rows = load_cell(os.path.join(res, cls, f"f{floor}"))
             n = len(rows)
             if n == 0:
-                lines.append("| " + " | ".join(
-                    [cls, floor, "0"] + ["-"] * 11) + " |")
+                lines.append(f"| {cls} | floor {floor} | 0* | - | - | - | - | no |")
                 continue
             mf = sum(v[0] for v in rows.values()) / n
             mm = sum(v[1] for v in rows.values()) / n
             mn = sum(v[2] for v in rows.values()) / n
             c3 = sum(v[3] for v in rows.values())
-            r_fill = 1 + sum(1 for pf in peer_fills if pf > mf)
-            r_m1 = 1 + sum(1 for pm in peer_m1s if pm > mm)
-            bf_f, bm_f = load_br27_paired(cls, list(rows))
-            win = "YES" if (mf > bgm and mf > grasp and mm >= 1.14) else "no"
-            lines.append("| " + " | ".join([
-                cls, floor, str(n), f"{mf:.3f}", f"{mm:.3f}", f"{mn:.3f}",
-                str(c3), str(r_fill), str(r_m1),
-                f"{mf - bgm:+.2f}", f"{mf - grasp:+.2f}",
-                f"{mf - bf_f:+.3f}" if bf_f is not None else "-",
-                f"{mm - bm_f:+.3f}" if bm_f is not None else "-",
-                win,
-            ]) + " |")
+            sq_f = "" if best_f is None or mf > best_f else SQUARE[lead_f]
+            sq_m = "" if best_m is None or mm > best_m else SQUARE[lead_m]
+            win = mf > bgm and mf > grasp and mm >= 1.14
+            wins += 1 if win else 0
+            cells = [cls, f"floor {floor}", f"{n}{'*' if n < 20 else ''}",
+                     f"{sq_f}{mf:.3f}", f"{sq_m}{mm:.3f}", f"{mn:.3f}",
+                     str(c3), "YES" if win else "no"]
+            if win:
+                lines.append("| " + " | ".join(f"**{c}**" for c in cells) + " |")
+            else:
+                lines.append("| " + " | ".join(cells) + " |")
         if ci == 1:
             # Fixed committed reference rows (GO2_BRIEF.md, 100 instances).
             for label, rn, rf, rm1, rm2, rc3 in BR1_REF:
-                r_fill = 1 + sum(1 for pf in peer_fills if pf > rf)
-                r_m1 = 1 + sum(1 for pm in peer_m1s if pm > rm1)
-                win = "YES" if (rf > bgm and rf > grasp and rm1 >= 1.14) else "no"
-                lines.append("| " + " | ".join([
-                    cls, label, str(rn), f"{rf:.3f}", f"{rm1:.3f}",
-                    f"{rm2:.3f}", str(rc3), str(r_fill), str(r_m1),
-                    f"{rf - bgm:+.2f}", f"{rf - grasp:+.2f}", "-", "-", win,
-                ]) + " |")
+                sq_f = "" if best_f is None or rf > best_f else SQUARE[lead_f]
+                sq_m = "" if best_m is None or rm1 > best_m else SQUARE[lead_m]
+                win = rf > bgm and rf > grasp and rm1 >= 1.14
+                wins += 1 if win else 0
+                cells = [cls, label, str(rn), f"{sq_f}{rf:.3f}",
+                         f"{sq_m}{rm1:.3f}", f"{rm2:.3f}", str(rc3),
+                         "YES" if win else "no"]
+                if win:
+                    lines.append("| " + " | ".join(f"**{c}**" for c in cells) + " |")
+                else:
+                    lines.append("| " + " | ".join(cells) + " |")
     print("\n".join(lines))
-    print(f"\npeers source: committed Ramos 2015 Tables 2.7/2.8 scan "
-          f"(asof {PB.get('asof')}); C3 = frozen select_go4 predicate "
-          f"(TAU=0.5); M1 HIGHER = better; r_fill/r_M1 = rank among methods "
-          f"with published values (GAGB/HE publish no M1); d_* paired vs "
-          f"BR27 rows on the SAME 20 instances; WIN = fill > both "
-          f"BGM2003 and GRASP_MO AND M1 >= 1.14.")
+    if wins:
+        print(f"\nWIN CANDIDATE: {wins} row - fill > BGM2003 and GRASP_MO and "
+              f"M1 >= 1.14. n=100 full campaign in order.")
+    print(f"\nsatir order: BGM2003 and GRASP_MO once (arrival required), "
+          "sonra other literatur, sonra bizim floor cells. Peer "
+          "the row Ramos 2015 Table 2.7/2.8 (asof "
+          f"{PB.get('asof')}); GAGB/HE M1 does not publish; peer M2/C3 does not publish "
+          "(kolon missing demek -). M1 HIGH is better; C3 = select_go4 overhang "
+          "violation (TAU=0.5). WIN = fill > BGM2003 and fill > GRASP_MO and "
+          "M1 >= 1.14. n* = cell not completed (n/20). Square = o metrikin "
+          "CLASS lideri; leading bizsek square missing.")
 
 
 if __name__ == "__main__":
