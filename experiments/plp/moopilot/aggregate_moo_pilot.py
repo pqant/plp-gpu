@@ -149,7 +149,16 @@ def main():
         m1_vals = [pval(PB["M1"], p, idx) for p in M1_PEER_KEYS]
         peer_cells = [f"{pstr(PB['fill'], p, idx)} / {pstr(PB.get('M1'), p, idx)}"
                       for p in PEER_COLS]
-        for floor in ("1.5", "1.7", "1.9", TAU[cls]):
+        # Pilot grid floors always print; extra floors (e.g. SALVO sub-1.5
+        # f1.3/f1.4 dirs) print when their result dir exists.
+        grid = {"1.5", "1.7", "1.9", TAU[cls]}
+        extra = set()
+        cls_dir = os.path.join(res, cls)
+        if os.path.isdir(cls_dir):
+            extra = {d[1:] for d in os.listdir(cls_dir)
+                     if d.startswith("f") and d[1:].replace(".", "", 1).isdigit()
+                     and os.path.isdir(os.path.join(cls_dir, d))}
+        for floor in sorted(grid | extra, key=float):
             rows = load_cell(os.path.join(res, cls, f"f{floor}"))
             n = len(rows)
             if n == 0:
