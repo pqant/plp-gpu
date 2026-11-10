@@ -2,17 +2,20 @@
 """Aggregate the epsilon-constraint floor pilot vs published peers and the
 paired BR27 baseline (cp-204, MOOPILOT_BRIEF.md).
 
-Layout (cp-205, maintainer terminal-readability directive): ONE horizontal
-markdown table - rows are methods (six published peers + our pilot cells +
-fixed BR1 reference rows), columns are metrics (n, fill, M1, M2, C3, WIN).
-Wide 20-column layouts are banned (they wrap unreadably in the terminal).
-Per (class, floor) cell over the first 20 instances: n (starred while
-incomplete < 20), mean fill/M1/M2, C3 violations (frozen select_go4
-predicate, TAU = 0.5), WIN flag: mean fill strictly above both class-matched
-HB_BGM2003 and GRASP_MO and mean M1 >= 1.14. Our cells carry the class
-leader's square on fill/M1 (none when we lead that metric); peers print
-published values as-is (GAGB/HE publish no M1; no peer publishes M2/C3).
-Peers from the committed Ramos 2015 scan
+Layout (RESTORED cp-206 per maintainer directive 2026-11-10 - supersedes the
+cp-205 method-row rewrite): ONE table, rows are (CLASS, Floor) cells plus the
+two fixed BR1 reference rows, columns are
+CLASS | Floor | n | * fill | * M1 | M2 | C3 | rank fill | rank M1 |
+vs BGM | vs GRASP | d_fill/BR27 | d_M1/BR27 | WIN | peer cells
+(HBal, HBR, GAGB, HE, BGM2003, GRASP_MO as "fill / M1"; GAGB/HE publish no
+M1). Stars/squares in the real header: our cell carries the class leader's
+colored square on fill/M1 (no square when we lead that metric); peer columns
+are emoji-labelled. WIN rows print bold. Per (class, floor) cell over the
+first 20 instances: n (starred while incomplete < 20), mean fill/M1/M2,
+C3 violations (frozen select_go4 predicate, TAU = 0.5), WIN flag: mean fill
+strictly above both class-matched HB_BGM2003 and GRASP_MO and mean M1 >= 1.14.
+Paired d_fill/BR27 / d_M1/BR27 compare the SAME instance names against the
+committed BR27 champion rows. Peers from the committed Ramos 2015 scan
 (corpus_scan_2026-11-08/pb_class_table.json). Usage:
 python aggregate_moo_pilot.py [RESULTS_DIR]
 """
@@ -30,11 +33,10 @@ from select_go4 import c3_violations  # noqa: E402
 
 PB = json.load(open(os.path.join(PLP, "fullcampaign", "corpus_scan_2026-11-08",
                                  "pb_class_table.json")))
-PEERS = ("HB_BGM2003", "GRASP_MO", "HBal", "HBR", "GAGB", "HE")  # row order
-PEER_LABEL = {"HBal": "HBal", "HBR": "HBR", "GAGB": "GAGB", "HE": "HE",
-              "HB_BGM2003": "BGM2003", "GRASP_MO": "GRASP_MO"}
+PEERS = ("HB_BGM2003", "GRASP_MO", "HBal", "HBR", "GAGB", "HE")
 SQUARE = {"HBal": "🟦", "HBR": "🟨", "GAGB": "🟪", "HE": "🟧",
           "HB_BGM2003": "🟫", "GRASP_MO": "🟩"}
+PEER_COLS = ("HBal", "HBR", "GAGB", "HE", "HB_BGM2003", "GRASP_MO")
 FILL_PEERS = ("HBal", "HBR", "GAGB", "HE", "HB_BGM2003", "GRASP_MO")
 M1_PEER_KEYS = ("HBal", "HBR", "HB_BGM2003", "GRASP_MO")  # GAGB/HE publish no M1
 TAU = {"BR1": "2.02", "BR2": "2.22", "BR3": "2.20", "BR4": "2.10",
@@ -115,10 +117,19 @@ def load_br27_paired(cls, names):
     return sum(fills) / len(fills), sum(m1s) / len(m1s)
 
 
+def rank(val, peer_vals):
+    """1 = best (higher is better); competition ranking by strictly-better."""
+    if val is None:
+        return "-"
+    return 1 + sum(1 for v in peer_vals if v is not None and v > val)
+
+
 def main():
     res = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "results_moop")
-    lines = ["| CLASS | Row | n | fill | M1 | M2 | C3 | WIN |",
-             "|" + "---|" * 8]
+    header = ("| CLASS | Floor | n | ⭐ fill | ⭐ M1 | M2 | C3 | 📊 fill | 📊 M1"
+              " | vs BGM | vs GRASP | d_fill/BR27 | d_M1/BR27 | WIN"
+              " | 🟦 HBal | 🟨 HBR | 🟪 GAGB | 🟧 HE | 🟫 BGM2003 | 🟩 GRASP_MO |")
+    lines = [header, "|" + "---|" * 20]
     wins = 0
     for ci in range(1, 8):
         cls = f"BR{ci}"
@@ -133,15 +144,17 @@ def main():
                        if pval(PB["M1"], p, idx) == best_m), None)
         bgm = pval(PB["fill"], "HB_BGM2003", idx) or 0.0
         grasp = pval(PB["fill"], "GRASP_MO", idx) or 0.0
-        for p in PEERS:
-            lines.append(f"| {cls} | {PEER_LABEL[p]} | - | "
-                         f"{pstr(PB['fill'], p, idx)} | "
-                         f"{pstr(PB.get('M1'), p, idx)} | - | - | - |")
+        fill_vals = [pval(PB["fill"], p, idx) for p in FILL_PEERS]
+        m1_vals = [pval(PB["M1"], p, idx) for p in M1_PEER_KEYS]
+        peer_cells = [f"{pstr(PB['fill'], p, idx)} / {pstr(PB.get('M1'), p, idx)}"
+                      for p in PEER_COLS]
         for floor in ("1.5", "1.7", "1.9", TAU[cls]):
             rows = load_cell(os.path.join(res, cls, f"f{floor}"))
             n = len(rows)
             if n == 0:
-                lines.append(f"| {cls} | floor {floor} | 0* | - | - | - | - | no |")
+                cells = [cls, floor, "0*", "-", "-", "-", "-", "-", "-", "-",
+                         "-", "-", "-", "no"] + peer_cells
+                lines.append("| " + " | ".join(cells) + " |")
                 continue
             mf = sum(v[0] for v in rows.values()) / n
             mm = sum(v[1] for v in rows.values()) / n
@@ -149,11 +162,16 @@ def main():
             c3 = sum(v[3] for v in rows.values())
             sq_f = "" if best_f is None or mf > best_f else SQUARE[lead_f]
             sq_m = "" if best_m is None or mm > best_m else SQUARE[lead_m]
+            bf, bm = load_br27_paired(cls, list(rows.keys()))
+            d_f = f"{mf - bf:+.3f}" if bf is not None else "-"
+            d_m = f"{mm - bm:+.3f}" if bm is not None else "-"
             win = mf > bgm and mf > grasp and mm >= 1.14
             wins += 1 if win else 0
-            cells = [cls, f"floor {floor}", f"{n}{'*' if n < 20 else ''}",
+            cells = [cls, floor, f"{n}{'*' if n < 20 else ''}",
                      f"{sq_f}{mf:.3f}", f"{sq_m}{mm:.3f}", f"{mn:.3f}",
-                     str(c3), "YES" if win else "no"]
+                     str(c3), str(rank(mf, fill_vals)), str(rank(mm, m1_vals)),
+                     f"{mf - bgm:+.2f}", f"{mf - grasp:+.2f}", d_f, d_m,
+                     "YES" if win else "no"] + peer_cells
             if win:
                 lines.append("| " + " | ".join(f"**{c}**" for c in cells) + " |")
             else:
@@ -167,23 +185,22 @@ def main():
                 wins += 1 if win else 0
                 cells = [cls, label, str(rn), f"{sq_f}{rf:.3f}",
                          f"{sq_m}{rm1:.3f}", f"{rm2:.3f}", str(rc3),
-                         "YES" if win else "no"]
-                if win:
-                    lines.append("| " + " | ".join(f"**{c}**" for c in cells) + " |")
-                else:
-                    lines.append("| " + " | ".join(cells) + " |")
+                         str(rank(rf, fill_vals)), str(rank(rm1, m1_vals)),
+                         f"{rf - bgm:+.2f}", f"{rf - grasp:+.2f}", "-", "-",
+                         "YES" if win else "no"] + peer_cells
+                lines.append("| " + " | ".join(f"**{c}**" for c in cells) + " |")
     print("\n".join(lines))
     if wins:
         print(f"\nWIN CANDIDATE: {wins} row - fill > BGM2003 and GRASP_MO and "
               f"M1 >= 1.14. n=100 full campaign in order.")
-    print(f"\nsatir order: BGM2003 and GRASP_MO once (arrival required), "
-          "sonra other literatur, sonra bizim floor cells. Peer "
-          "the row Ramos 2015 Table 2.7/2.8 (asof "
-          f"{PB.get('asof')}); GAGB/HE M1 does not publish; peer M2/C3 does not publish "
-          "(kolon missing demek -). M1 HIGH is better; C3 = select_go4 overhang "
-          "violation (TAU=0.5). WIN = fill > BGM2003 and fill > GRASP_MO and "
-          "M1 >= 1.14. n* = cell not completed (n/20). Square = o metrikin "
-          "CLASS lideri; leading bizsek square missing.")
+    print(f"\nsozluk: peer cells 'fill / M1' (GAGB/HE M1 '-'), peer "
+          f"values Ramos 2015 Table 2.7/2.8 (asof {PB.get('asof')}); "
+          "⭐ = bizim cells; bizim fill hucresindeki square = sinifin fill "
+          "liderinin color (M1 lideri bizsek square missing); M1 HIGH is better; "
+          "M2 low good; C3 = select_go4 overhang violation (TAU=0.5); WIN = fill "
+          "> BGM2003 and GRASP_MO and M1 >= 1.14; n* = cell not completed "
+          "(n/20); 📊 = in the class sorting (1 = most good); vs = fill difference; "
+          "d_/BR27 = same on the instances BR27 sample against paired difference.")
 
 
 if __name__ == "__main__":
