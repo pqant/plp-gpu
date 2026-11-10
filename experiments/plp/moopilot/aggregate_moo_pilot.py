@@ -8,9 +8,10 @@ two fixed BR1 reference rows, columns are
 CLASS | Floor | n | * fill | * M1 | M2 | C3 | rank fill | rank M1 |
 vs BGM | vs GRASP | d_fill/BR27 | d_M1/BR27 | WIN | peer cells
 (HBal, HBR, GAGB, HE, BGM2003, GRASP_MO as "fill / M1"; GAGB/HE publish no
-M1). Stars/squares in the real header: our cell carries the class leader's
-colored square on fill/M1 (no square when we lead that metric); peer columns
-are emoji-labelled. WIN rows print bold. Per (class, floor) cell over the
+M1). Stars/squares in the real header: our cell carries a star on fill/M1 when we
+lead that metric in the class, otherwise the class leader's colored square
+(maintainer directive cp-207: star our #1 cells for readability); peer
+columns are emoji-labelled. WIN rows print bold. Per (class, floor) cell over the
 first 20 instances: n (starred while incomplete < 20), mean fill/M1/M2,
 C3 violations (frozen select_go4 predicate, TAU = 0.5), WIN flag: mean fill
 strictly above both class-matched HB_BGM2003 and GRASP_MO and mean M1 >= 1.14.
@@ -160,8 +161,8 @@ def main():
             mm = sum(v[1] for v in rows.values()) / n
             mn = sum(v[2] for v in rows.values()) / n
             c3 = sum(v[3] for v in rows.values())
-            sq_f = "" if best_f is None or mf > best_f else SQUARE[lead_f]
-            sq_m = "" if best_m is None or mm > best_m else SQUARE[lead_m]
+            sq_f = "⭐" if best_f is None or mf > best_f else SQUARE[lead_f]
+            sq_m = "⭐" if best_m is None or mm > best_m else SQUARE[lead_m]
             bf, bm = load_br27_paired(cls, list(rows.keys()))
             d_f = f"{mf - bf:+.3f}" if bf is not None else "-"
             d_m = f"{mm - bm:+.3f}" if bm is not None else "-"
@@ -179,8 +180,8 @@ def main():
         if ci == 1:
             # Fixed committed reference rows (GO2_BRIEF.md, 100 instances).
             for label, rn, rf, rm1, rm2, rc3 in BR1_REF:
-                sq_f = "" if best_f is None or rf > best_f else SQUARE[lead_f]
-                sq_m = "" if best_m is None or rm1 > best_m else SQUARE[lead_m]
+                sq_f = "⭐" if best_f is None or rf > best_f else SQUARE[lead_f]
+                sq_m = "⭐" if best_m is None or rm1 > best_m else SQUARE[lead_m]
                 win = rf > bgm and rf > grasp and rm1 >= 1.14
                 wins += 1 if win else 0
                 cells = [cls, label, str(rn), f"{sq_f}{rf:.3f}",
@@ -195,8 +196,9 @@ def main():
               f"M1 >= 1.14. n=100 full campaign in order.")
     print(f"\nsozluk: peer cells 'fill / M1' (GAGB/HE M1 '-'), peer "
           f"values Ramos 2015 Table 2.7/2.8 (asof {PB.get('asof')}); "
-          "⭐ = bizim cells; bizim fill hucresindeki square = sinifin fill "
-          "liderinin color (M1 lideri bizsek square missing); M1 HIGH is better; "
+          "⭐ next to = o in the metric CLASS 1.we are (maintainer direktifi cp-207); "
+          "colored square = o in the metric leading rival, square color peer from the icon; "
+          "M1 HIGH is better; "
           "M2 low good; C3 = select_go4 overhang violation (TAU=0.5); WIN = fill "
           "> BGM2003 and GRASP_MO and M1 >= 1.14; n* = cell not completed "
           "(n/20); 📊 = in the class sorting (1 = most good); vs = fill difference; "
