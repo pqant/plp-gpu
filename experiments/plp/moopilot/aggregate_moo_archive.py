@@ -47,11 +47,12 @@ M1_PEER_KEYS = ("HBal", "HBR", "HB_BGM2003", "GRASP_MO")
 OFFLINE_M1 = 1.20          # buffer above the 1.14 WIN gate during selection
 WIN_M1 = 1.14              # final gate for the WIN claim
 CLASSES = ("BR5", "BR6", "BR7")
-CELL = "f1.3-a500"
+CELL = os.environ.get("MOO_ARCHIVE_CELL", "f1.3-a500")
 INST_DIR = os.path.join(PLP, "data", "instances_full")
 MOOP_DIR = os.path.join(HERE, "results_moop")
-ARCH_DIR = os.path.join(HERE, "results_archive")
-AUDIT = os.path.join(HERE, "logs", "moop_archive_selection.tsv")
+ARCH_DIR = os.path.join(HERE, os.environ.get("MOO_ARCHIVE_TREE", "results_archive"))
+AUDIT = os.path.join(HERE, "logs",
+                     os.environ.get("MOO_ARCHIVE_AUDIT", "moop_archive_selection.tsv"))
 
 
 def pval(d, peer, idx):
@@ -253,7 +254,7 @@ def main():
         if not arcs:
             pending.append(cls)
             continue
-        add_row("1.3-a500", {k: v["raw"] for k, v in arcs.items()})
+        add_row(CELL[1:], {k: v["raw"] for k, v in arcs.items()})
 
         names = sorted(arcs)
         fronts = []
