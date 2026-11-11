@@ -22,6 +22,7 @@
 // Build (macOS/Linux): g++ -O3 -std=c++17 plp_stack_val.cpp -o plp_stack_val
 #include "../gpu/plp_common.hpp"
 
+#include <array>
 #include <cassert>
 #include <ctime>
 #include <limits>
@@ -84,6 +85,13 @@ struct ScoreCfg {
                                 // evaluation on the greedy funnel (0 = off;
                                 // off keeps every path byte-identical to the
                                 // plp_stack_lns build)
+    int seq_rounds = 0;         // LVS B2 (LVS_BRIEF.md): packing-sequence
+                                // tabu rounds after the outer loop (0 = off;
+                                // off keeps every path byte-identical to the
+                                // B1 engine)
+    int seq_tenure = 20;        // LVS B2: circular tabu-list size (whole
+                                // sequences, no aspiration)
+    int seq_seed = 0;           // LVS B2: seeded neighbor RNG (deterministic)
     struct ValOrient { int w, d, h; };
     std::vector<std::vector<ValOrient>> val_lib;  // per-type distinct
                                                   // orientations (B1 fits test)
@@ -549,19 +557,59 @@ size_t gen_rs_blocklist(const RS& rs, const std::vector<int>& bres, size_t no_su
             val_keys(rs, bres, *b, *cfg, c.loss, c.eff);
             v.push_back(c);
         }
-        const bool vol_first = cfg->val_eval == 1;
-        std::stable_sort(v.begin(), v.end(), [&](const ValCand& a, const ValCand& b) {
-            if (vol_first) {
-                if (a.b->vol != b.b->vol) return a.b->vol > b.b->vol;
-            } else {
+        if (cfg->val_eval >= 3) {
+            // Fidelity revision (measured cp-219): the broad pool lets the
+            // lookahead reward small blocks and cost ceiling on every smoke
+            // instance. Restrict the competition to the arrangement class it
+            // was defined on: blocks built from a single stock type compete
+            // under the lookahead key INSIDE their class; cross-class order
+            // keeps the funnel order untouched. Mode 3 = loss-first,
+            // mode 4 = volume-first with (loss, eff) tie-breaks.
+            auto type_of = [](const Block& b) {
+                int t = -1, n = 0;
+                for (size_t i = 0; i < b.cnt.size(); i++)
+                    if (b.cnt[i] > 0) { t = (int)i; n++; }
+                return n == 1 ? t : -1;      // mixed-type blocks never group
+            };
+            std::map<int, std::vector<size_t>> slots;
+            for (size_t k = 0; k < v.size(); k++) {
+                int t = type_of(*v[k].b);
+                if (t >= 0) slots[t].push_back(k);
+            }
+            const bool vf = cfg->val_eval == 4;
+            for (auto& kv : slots) {
+                std::vector<size_t> idx = kv.second;    // slot positions
+                if (idx.size() < 2) continue;
+                std::vector<size_t> order = idx;        // ranked candidate order
+                std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                    const ValCand& x = v[a]; const ValCand& y = v[b];
+                    if (vf && x.b->vol != y.b->vol) return x.b->vol > y.b->vol;
+                    if (x.loss != y.loss) return x.loss < y.loss;
+                    if (x.eff != y.eff) return x.eff > y.eff;
+                    if (!vf && x.b->vol != y.b->vol) return x.b->vol > y.b->vol;
+                    return false;
+                });
+                std::vector<const Block*> ptrs;
+                ptrs.reserve(order.size());
+                for (size_t k : order) ptrs.push_back(v[k].b);
+                std::sort(idx.begin(), idx.end());
+                for (size_t j = 0; j < idx.size(); j++) v[idx[j]].b = ptrs[j];
+            }
+        } else {
+            const bool vol_first = cfg->val_eval == 1;
+            std::stable_sort(v.begin(), v.end(), [&](const ValCand& a, const ValCand& b) {
+                if (vol_first) {
+                    if (a.b->vol != b.b->vol) return a.b->vol > b.b->vol;
+                } else {
+                    if (a.loss != b.loss) return a.loss < b.loss;
+                    if (a.eff != b.eff) return a.eff > b.eff;
+                }
                 if (a.loss != b.loss) return a.loss < b.loss;
                 if (a.eff != b.eff) return a.eff > b.eff;
-            }
-            if (a.loss != b.loss) return a.loss < b.loss;
-            if (a.eff != b.eff) return a.eff > b.eff;
-            if (!vol_first && a.b->vol != b.b->vol) return a.b->vol > b.b->vol;
-            return false;
-        });
+                if (!vol_first && a.b->vol != b.b->vol) return a.b->vol > b.b->vol;
+                return false;
+            });
+        }
         out.clear();
         for (const auto& c : v) {
             out.push_back(c.b);
@@ -1053,6 +1101,148 @@ void run_stage(const Instance& inst, const std::vector<Block>& Bll,
             record_and_emit(s);
         }
     }
+
+    // TSA-SEQ (LVS_BRIEF.md phase B2): tabu search on packing sequences.
+    // Encoding (registered): Ps[k] is the index chosen from the admissible
+    // list (capped at maxarr) of the k-th fillable space in the funnel's
+    // stack order; unfilled pops consume no position. Decode replays that
+    // sequence (1-arr); the double decode replays again with a wider
+    // admissible list wherever the sequence leaves a position at default
+    // (1+2-arr analog: deeper ArrList class), and the better volume wins. The tabu list stores whole
+    // sequences (hashes) in a circular buffer, no aspiration. Neighborhoods:
+    // large = fresh random index at a random position; small = cyclic +/-1 at
+    // a fixed position. Round count is a FIXED budget (no wall-clock bound),
+    // so the whole block is deterministic under a seed; seq_rounds == 0
+    // keeps every path byte-identical (the B1 gate).
+    if (cfg && arch && score_on(cfg) && cfg->mode == 2 && cfg->seq_rounds > 0 &&
+        !best.placed.empty()) {
+        const size_t maxarr = 16;        // ArrList cap (registered)
+        const size_t widearr = 64;       // 1+2-arr analog list cap
+        const int NBR = 12;              // neighbors per round (registered)
+        uint64_t sbase = (uint64_t)cfg->seq_seed * 0x9E3779B97F4A7C15ULL +
+                         0x2545F4914F6CDD1DULL;
+        std::mt19937_64 rng(sbase);
+        auto decode = [&](const std::vector<int>& ps, bool redeploy,
+                          std::vector<int>* caps_out) {
+            State s;
+            s.bres.reserve(inst.items.size());
+            for (const auto& it : inst.items) s.bres.push_back(it.qty);
+            s.stk.push_back({0, 0, 0, inst.L, inst.W, inst.H});
+            std::vector<const Block*> cands, wide;
+            size_t k = 0;
+            while (!s.stk.empty()) {
+                RS rs = s.stk.back();
+                size_t n = gen_rs_blocklist(rs, s.bres, maxarr, Bll, s.fast, cands, cfg);
+                if (n == 0) { s.stk.pop_back(); continue; }
+                int ia = (k < ps.size()) ? ps[k] : 0;
+                if (ia < 0 || (size_t)ia >= n) ia = 0;
+                const Block* bl = cands[ia];
+                if (redeploy && ia == 0) {   // 1+2-arr analog: the wider list
+                    size_t n2 = gen_rs_blocklist(rs, s.bres, widearr, Bll, s.fast, wide, cfg);
+                    if (n2 > 0) bl = wide[0];
+                }
+                s.stk.pop_back();
+                if (caps_out) caps_out->push_back((int)n);
+                update_state(s, rs, *bl);
+                k++;
+            }
+            return s;
+        };
+        auto seq_hash = [](const std::vector<int>& ps) {
+            unsigned long long h = 1469598103934665603ULL;  // FNV-1a 64
+            auto mix = [&h](int x) {
+                h ^= (unsigned long long)(unsigned int)x;
+                h *= 1099511628211ULL;
+            };
+            mix((int)ps.size());
+            for (int x : ps) mix(x);
+            return h;
+        };
+        std::vector<int> caps;
+        State s0 = decode(std::vector<int>(), false, &caps);
+        record_and_emit(s0);
+        const size_t len = caps.size();
+        if (len > 0) {
+            // Seed at the emitted champion: replay the funnel and take, for
+            // each stack-order space, the index of the block whose boxes all
+            // sit exactly on the champion's placement (0 when no list entry
+            // matches). The TSA then searches AROUND the best packing, as
+            // the registered source's TSA decodes good sequences; the seed
+            // rotation of the wave provides the diversification.
+            std::set<std::array<long long, 7>> champ;
+            for (const auto& b : best.placed)
+                champ.insert({b.item_type, b.x, b.y, b.z, b.w, b.d, b.h});
+            std::vector<int> cur;
+            {
+                State sw;
+                sw.bres.reserve(inst.items.size());
+                for (const auto& it : inst.items) sw.bres.push_back(it.qty);
+                sw.stk.push_back({0, 0, 0, inst.L, inst.W, inst.H});
+                std::vector<const Block*> cands;
+                size_t k = 0;
+                while (!sw.stk.empty()) {
+                    RS rs = sw.stk.back();
+                    size_t n = gen_rs_blocklist(rs, sw.bres, maxarr, Bll, sw.fast, cands, cfg);
+                    if (n == 0) { sw.stk.pop_back(); continue; }
+                    int ia = 0;
+                    for (size_t c = 0; c < n; c++) {
+                        bool all = true;
+                        for (const auto& q : cands[c]->boxes) {
+                            if (!champ.count({q.ti, rs.x + q.x, rs.y + q.y, rs.z + q.z,
+                                              q.w, q.d, q.h})) { all = false; break; }
+                        }
+                        if (all && cands[c]->boxes.empty()) { all = false; }
+                        if (all) { ia = (int)c; break; }
+                    }
+                    sw.stk.pop_back();
+                    cur.push_back(ia);
+                    update_state(sw, rs, *cands[ia]);
+                }
+            }
+            const size_t tsz = (size_t)std::max(1, cfg->seq_tenure);
+            std::vector<unsigned long long> tablist(tsz, 0);   // 0 = empty slot
+            size_t thead = 0;
+            for (int r = 0; r < cfg->seq_rounds; r++) {
+                long long bestnv = -1;
+                bool found = false;
+                std::vector<int> bestseq;
+                unsigned long long besth = 0;
+                State bestst;
+                for (int q = 0; q < NBR; q++) {
+                    std::vector<int> nb = cur;
+                    size_t p = (size_t)(rng() % len);
+                    if (nb.size() <= p) nb.resize(p + 1, 0);
+                    const int cap = std::max(1, caps[p]);
+                    if ((q & 1) == 0) {                        // small: cyclic
+                        const int dir = (q & 2) ? 1 : -1;
+                        nb[p] = (int)(((long long)nb[p] + dir + cap) % cap);
+                    } else {                                   // large: random
+                        nb[p] = (int)(rng() % (unsigned)cap);
+                    }
+                    const unsigned long long hh = seq_hash(nb);
+                    bool is_tabu = false;
+                    for (unsigned long long t : tablist)
+                        if (t == hh) { is_tabu = true; break; }
+                    if (is_tabu) continue;
+                    State sa = decode(nb, false, nullptr);     // 1-arr
+                    State sb = decode(nb, true, nullptr);      // 1+2-arr
+                    bool sb_better = sb.v > sa.v;
+                    if (std::max(sa.v, sb.v) > bestnv) {
+                        bestnv = std::max(sa.v, sb.v);
+                        found = true;
+                        bestseq = std::move(nb);
+                        besth = hh;
+                        bestst = sb_better ? std::move(sb) : std::move(sa);
+                    }
+                }
+                if (!found) break;                 // neighborhood tabu-saturated
+                tablist[thead] = besth;
+                thead = (thead + 1) % tsz;
+                cur = std::move(bestseq);
+                record_and_emit(bestst);
+            }
+        }
+    }
 }
 
 // Final independent audit before any output (GO2_BRIEF "check_feasible_one is
@@ -1114,7 +1304,8 @@ int main(int argc, char** argv) {
             " [--band F] [--emit-band F] [--emit-m1-floor F] [--archive K]"
             " [--rcl-seed N] [--rcl-theta F]"
             " [--lns-rounds N] [--lns-k K] [--lns-seed S] [--lns-effort E]"
-            " [--val-eval N] [--json]\n",
+            " [--val-eval N] [--seq-rounds N] [--seq-tenure T] [--seq-seed S]"
+            " [--json]\n",
             argv[0]);
         return 1;
     }
@@ -1134,6 +1325,7 @@ int main(int argc, char** argv) {
     int lns_seed = 0;
     int lns_effort = 8;
     int val_eval_arg = 0;
+    int seq_rounds_arg = 0, seq_tenure_arg = -1, seq_seed_arg = 0;
     double band_arg = -1.0, emit_band_arg = -1.0, emit_m1_floor_arg = -1.0;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
@@ -1163,6 +1355,9 @@ int main(int argc, char** argv) {
         else if (a == "--lns-seed") lns_seed = std::stoi(val("--lns-seed"));
         else if (a == "--lns-effort") lns_effort = std::stoi(val("--lns-effort"));
         else if (a == "--val-eval") val_eval_arg = std::stoi(val("--val-eval"));
+        else if (a == "--seq-rounds") seq_rounds_arg = std::stoi(val("--seq-rounds"));
+        else if (a == "--seq-tenure") seq_tenure_arg = std::stoi(val("--seq-tenure"));
+        else if (a == "--seq-seed") seq_seed_arg = std::stoi(val("--seq-seed"));
         else if (a == "--debug-effort") dbg_effort = std::stoi(val("--debug-effort"));
         else if (a == "--json") as_json = true;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
@@ -1188,9 +1383,14 @@ int main(int argc, char** argv) {
         cfg.lns_effort = lns_effort;
     }
     if (val_eval_arg != 0) cfg.val_eval = val_eval_arg;                        // LVS B1 knob
-    if (cfg.val_eval < 0 || cfg.val_eval > 2) {
-        std::fprintf(stderr, "error: --val-eval expects 0|1|2\n");
+    if (cfg.val_eval < 0 || cfg.val_eval > 4) {
+        std::fprintf(stderr, "error: --val-eval expects 0..4\n");
         return 3;
+    }
+    if (seq_rounds_arg > 0) {                                                    // LVS B2 knobs
+        cfg.seq_rounds = seq_rounds_arg;
+        if (seq_tenure_arg > 0) cfg.seq_tenure = seq_tenure_arg;
+        cfg.seq_seed = seq_seed_arg;
     }
 
     Instance inst;
@@ -1283,8 +1483,9 @@ int main(int argc, char** argv) {
                          " t=%.1fs bl1=%zu bl2=%zu scoring=%s\n",
                  inst_path.c_str(), r.n_boxes, fill, r.m1, r.m2,
                  (long long)r.n_passes, el, simple.size(), gp.size(), scoring.c_str());
-    if (cfg.val_eval > 0)
-        std::fprintf(stderr, "[lvs] %s val_eval=%d\n", inst_path.c_str(), cfg.val_eval);
+    if (cfg.val_eval > 0 || cfg.seq_rounds > 0)
+        std::fprintf(stderr, "[lvs] %s val_eval=%d seq_rounds=%d\n", inst_path.c_str(),
+                     cfg.val_eval, cfg.seq_rounds);
 
     std::string out_js = to_json(r);
     if (arch_on) {
