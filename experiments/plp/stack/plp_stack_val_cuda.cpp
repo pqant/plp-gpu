@@ -24,6 +24,7 @@
 #include <cuda_runtime.h>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <cstdio>
 
 #include <array>
@@ -532,43 +533,60 @@ uint64_t g_rcl_nonce = 0;
 
 // ---------------------------------------------------------------------------
 // LVS GPU admissibility scan (cp-224, maintainer directive: kernel lands for
-// the n=100 wave). Integer-only device replica of gen_rs_blocklist's
-// admissible() predicate, run over the whole stage list per call; the CPU
-// loops then consult bits[]. Order-independence proof: the support sum s(q)
-// only receives boxes with z2 == q.z (strictly lower z-group; same-group
-// boxes have z+h > z and never match), so the result cannot depend on the
-// processing order that block_supported's sort establishes. Byte-ident gate:
-// LVS_GPU=1 output must equal LVS_GPU=0 output (and the frozen binary) on
-// reference instances before any wave uses this binary.
+// the n=100 wave; cp-225 Tur 2 speed pass). Integer-only device replica of
+// gen_rs_blocklist's admissible() predicate, run over the whole stage list
+// per call; the CPU loops then consult bits[]. Order-independence proof:
+// the support sum s(q) only receives boxes with z2 == q.z (strictly lower
+// z-group; same-group boxes have z+h > z and never match), so the result
+// cannot depend on the processing order that block_supported's sort
+// establishes. Byte-ident gate: LVS_GPU=1 output must equal LVS_GPU=0 output
+// (and the frozen binary) on reference instances before any wave uses this
+// binary.
+// World-z fidelity (cp-225): block_supported() evaluates the support test in
+// WORLD coordinates (z = rs.z + q.z) for both the z>0 guard and the fast[]
+// z2 match; the v1 replica compared block-relative q.z, which is only
+// equivalent when rs.z == 0. v2 matches the CPU predicate exactly.
 struct LvsGPUBox { int x, y, z, w, d, h; };
 struct LvsGPUBlock { int mx, my, mz; int boff, nbox; };
-struct LvsGPUArgs { int x, y, z, mx, my, mz; };
+// cp-225: per-call scalars travel inside the fused device stage buffer so
+// the captured CUDA graph never needs kernel-parameter updates.
+struct LvsGPUArgs { int x, y, z, mx, my, mz; int ntypes, nfast, nb; };
+
+// Fused per-call stage layout in one device buffer (single H2D copy from
+// pinned memory): [LvsGPUArgs][bres: ntypes ints][fast: nfast FastBoxes].
+// STAGE_BRES_OFF keeps the int array 64B-aligned; host and device compute
+// the fast offset identically from ntypes (constant per process).
+static const size_t STAGE_BRES_OFF = 64;
 
 __global__ void lvs_admissible_kernel(
-    const LvsGPUArgs rs, const int* __restrict__ bres, int ntypes,
+    const char* __restrict__ stage,
     const LvsGPUBlock* __restrict__ blocks, const int* __restrict__ cnts,
-    const LvsGPUBox* __restrict__ boxes, const plp::FastBox* __restrict__ fast,
-    int nfast, int nb, unsigned char* __restrict__ bits)
+    const LvsGPUBox* __restrict__ boxes, unsigned char* __restrict__ bits)
 {
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nb;
+    LvsGPUArgs a = *(const LvsGPUArgs*)stage;
+    const int* __restrict__ bres = (const int*)(stage + STAGE_BRES_OFF);
+    const plp::FastBox* __restrict__ fast = (const plp::FastBox*)(
+        stage + STAGE_BRES_OFF + (size_t)a.ntypes * sizeof(int));
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < a.nb;
          i += gridDim.x * blockDim.x) {
         unsigned char ok = 1;
         LvsGPUBlock bl = blocks[i];
-        if (bl.mx > rs.mx || bl.my > rs.my || bl.mz > rs.mz) ok = 0;
+        if (bl.mx > a.mx || bl.my > a.my || bl.mz > a.mz) ok = 0;
         if (ok) {
-            const int* c = cnts + (size_t)i * ntypes;
-            for (int t = 0; t < ntypes; t++)
+            const int* c = cnts + (size_t)i * a.ntypes;
+            for (int t = 0; t < a.ntypes; t++)
                 if (c[t] > bres[t]) { ok = 0; break; }
         }
         if (ok) {
             for (int b = 0; b < bl.nbox && ok; b++) {
                 LvsGPUBox q = boxes[bl.boff + b];
-                if (q.z <= 0) continue;
+                int wz = a.z + q.z;   // world z (block_supported parity)
+                if (wz <= 0) continue;
                 long long s = 0;
-                int x = rs.x + q.x, y = rs.y + q.y;
-                for (int f = 0; f < nfast; f++) {
+                int x = a.x + q.x, y = a.y + q.y;
+                for (int f = 0; f < a.nfast; f++) {
                     plp::FastBox fb = fast[f];
-                    if (fb.z2 != q.z) continue;
+                    if (fb.z2 != wz) continue;
                     long long ox = std::min((long long)x + q.w, (long long)fb.x2)
                                    - std::max((long long)x, (long long)fb.x);
                     if (ox <= 0) continue;
@@ -578,14 +596,15 @@ __global__ void lvs_admissible_kernel(
                 }
                 for (int b2 = 0; b2 < bl.nbox; b2++) {
                     LvsGPUBox q2 = boxes[bl.boff + b2];
+                    // rs.z cancels: (a.z+q2.z+q2.h) == wz  <=>  q2.z+q2.h == q.z
                     if (q2.z + q2.h != q.z) continue;
                     long long ox = std::min((long long)x + q.w,
-                                            (long long)rs.x + q2.x + q2.w)
-                                   - std::max((long long)x, (long long)rs.x + q2.x);
+                                            (long long)a.x + q2.x + q2.w)
+                                   - std::max((long long)x, (long long)a.x + q2.x);
                     if (ox <= 0) continue;
                     long long oy = std::min((long long)y + q.d,
-                                            (long long)rs.y + q2.y + q2.d)
-                                   - std::max((long long)y, (long long)rs.y + q2.y);
+                                            (long long)a.y + q2.y + q2.d)
+                                   - std::max((long long)y, (long long)a.y + q2.y);
                     if (oy > 0) s += ox * oy;
                 }
                 if (s != (long long)q.w * q.d) ok = 0;
@@ -597,18 +616,24 @@ __global__ void lvs_admissible_kernel(
 
 static struct LvsGpuState {
     bool broken = false;
-    unsigned long long key = 0;
+    // cp-225 O(1) cache identity: both stage lists are built once
+    // (gen_simple/gen_gp), passed as const references and never mutated;
+    // both stay alive until main returns, so (data(), size()) is a
+    // collision-free identity for the loaded device replica.
+    const void* bll_ptr = nullptr;
     int nb = 0, ntypes = 0, cap_fast = 0;
     LvsGPUBlock* d_blocks = nullptr;
     int* d_cnts = nullptr;
     LvsGPUBox* d_boxes = nullptr;
-    plp::FastBox* d_fast = nullptr;
-    int* d_bres = nullptr;
+    char* d_stage = nullptr;              // fused per-call upload buffer
     unsigned char* d_bits = nullptr;
     std::vector<LvsGPUBlock> h_blocks;
-    std::vector<int> h_cnts, h_bres;
+    std::vector<int> h_cnts;
     std::vector<LvsGPUBox> h_boxes;
-    std::vector<unsigned char> h_bits;
+    unsigned char* h_stage = nullptr;     // pinned host staging (fused)
+    unsigned char* h_bits = nullptr;      // pinned host staging (D2H)
+    cudaStream_t stream = nullptr;        // non-blocking: graph + async copies
+    cudaGraphExec_t graph_exec = nullptr; // captured single-kernel graph
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     long ncalls = 0;
     double kernel_ms = 0, pack_ms = 0;
@@ -644,23 +669,28 @@ static bool lvs_gpu_admissible(const RS& rs, const std::vector<int>& bres,
     LvsGpuState& G = g_lvs_gpu;
     const int nb = (int)Bll.size();
     const int ntypes = (int)bres.size();
-    unsigned long long k = 1469598103934665603ull;
-    auto mix = [&k](unsigned long long v) { k ^= v + 0x9e3779b97f4a7c15ull; k *= 1099511628211ull; };
-    mix((unsigned long long)nb); mix((unsigned long long)ntypes);
-    size_t tot_boxes = 0;
-    for (int i = 0; i < nb; i++) {
-        const Block& bl = Bll[i];
-        if ((int)bl.cnt.size() != ntypes) { G.broken = true; return false; }
-        mix((unsigned long long)(bl.mx * 73856093 + bl.my * 19349663 + bl.mz * 83492791));
-        mix((unsigned long long)bl.boxes.size());
-        tot_boxes += bl.boxes.size();
+    const int nfast = (int)fast.size();
+    const void* p = (const void*)Bll.data();
+    if (!G.stream && cudaStreamCreateWithFlags(&G.stream, cudaStreamNonBlocking) != cudaSuccess) {
+        G.stream = nullptr; G.broken = true; return false;
     }
-    mix(tot_boxes);
-    if (k != G.key || G.d_blocks == nullptr || nb > G.nb ||
-        (size_t)tot_boxes > G.h_boxes.size()) {
+    // cp-225 rebuild path: device replica is rebuilt only when a different
+    // (or not-yet-loaded) stage list is presented. v1 hashed all nb blocks
+    // with an FNV mix on EVERY call - that O(nb) loop was the pack_ms bulk.
+    if (p != G.bll_ptr || nb != G.nb || ntypes != G.ntypes ||
+        G.d_blocks == nullptr || G.d_cnts == nullptr || G.d_boxes == nullptr ||
+        G.d_bits == nullptr) {
+        if (G.graph_exec) { cudaGraphExecDestroy(G.graph_exec); G.graph_exec = nullptr; }
+        size_t tot_boxes = 0;
         G.h_blocks.resize(nb);
         G.h_cnts.resize((size_t)nb * ntypes);
-        G.h_boxes.clear(); G.h_boxes.reserve(tot_boxes);
+        G.h_boxes.clear();
+        for (int i = 0; i < nb; i++) {
+            const Block& bl = Bll[i];
+            if ((int)bl.cnt.size() != ntypes) { G.broken = true; return false; }
+            tot_boxes += bl.boxes.size();
+        }
+        G.h_boxes.reserve(tot_boxes);
         int boff = 0;
         for (int i = 0; i < nb; i++) {
             const Block& bl = Bll[i];
@@ -672,50 +702,90 @@ static bool lvs_gpu_admissible(const RS& rs, const std::vector<int>& bres,
                 G.h_boxes.push_back(LvsGPUBox{q.x, q.y, q.z, q.w, q.d, q.h});
             boff += gb.nbox;
         }
-        if (G.d_blocks) { cudaFree(G.d_blocks); cudaFree(G.d_cnts); cudaFree(G.d_boxes); cudaFree(G.d_bres); cudaFree(G.d_bits); }
-        G.d_blocks = nullptr; G.d_cnts = G.d_bres = nullptr; G.d_boxes = nullptr; G.d_bits = nullptr;
+        if (G.d_blocks) { cudaFree(G.d_blocks); cudaFree(G.d_cnts); cudaFree(G.d_boxes); cudaFree(G.d_bits); }
+        G.d_blocks = nullptr; G.d_cnts = nullptr; G.d_boxes = nullptr; G.d_bits = nullptr;
+        if (G.d_stage) cudaFree(G.d_stage);
+        if (G.h_stage) cudaFreeHost(G.h_stage);
+        if (G.h_bits) cudaFreeHost(G.h_bits);
+        G.d_stage = nullptr; G.h_stage = nullptr; G.h_bits = nullptr;
+        G.cap_fast = nfast + 64;
         LVS_CK(cudaMalloc((void**)&G.d_blocks, (size_t)nb * sizeof(LvsGPUBlock)));
         LVS_CK(cudaMalloc((void**)&G.d_cnts, (size_t)nb * ntypes * sizeof(int)));
-        LVS_CK(cudaMalloc((void**)&G.d_boxes, (size_t)tot_boxes * sizeof(LvsGPUBox)));
-        LVS_CK(cudaMalloc((void**)&G.d_bres, (size_t)ntypes * sizeof(int)));
+        LVS_CK(cudaMalloc((void**)&G.d_boxes, tot_boxes * sizeof(LvsGPUBox)));
         LVS_CK(cudaMalloc((void**)&G.d_bits, (size_t)nb));
-        LVS_CK(cudaMemcpy(G.d_blocks, G.h_blocks.data(), (size_t)nb * sizeof(LvsGPUBlock), cudaMemcpyHostToDevice));
-        LVS_CK(cudaMemcpy(G.d_cnts, G.h_cnts.data(), (size_t)nb * ntypes * sizeof(int), cudaMemcpyHostToDevice));
-        LVS_CK(cudaMemcpy(G.d_boxes, G.h_boxes.data(), (size_t)tot_boxes * sizeof(LvsGPUBox), cudaMemcpyHostToDevice));
-        G.key = k; G.nb = nb; G.ntypes = ntypes;
-        if (G.cap_fast < (int)fast.size()) {
-            if (G.d_fast) cudaFree(G.d_fast);
-            G.cap_fast = (int)fast.size() + 64;
-            LVS_CK(cudaMalloc((void**)&G.d_fast, (size_t)G.cap_fast * sizeof(plp::FastBox)));
+        LVS_CK(cudaMalloc((void**)&G.d_stage, STAGE_BRES_OFF
+                 + (size_t)ntypes * sizeof(int) + (size_t)G.cap_fast * sizeof(plp::FastBox)));
+        LVS_CK(cudaHostAlloc((void**)&G.h_stage, STAGE_BRES_OFF
+                 + (size_t)ntypes * sizeof(int) + (size_t)G.cap_fast * sizeof(plp::FastBox),
+                 cudaHostAllocDefault));
+        LVS_CK(cudaHostAlloc((void**)&G.h_bits, (size_t)nb, cudaHostAllocDefault));
+        // Replica upload rides the same stream as the kernel (ordering).
+        LVS_CK(cudaMemcpyAsync(G.d_blocks, G.h_blocks.data(), (size_t)nb * sizeof(LvsGPUBlock), cudaMemcpyHostToDevice, G.stream));
+        LVS_CK(cudaMemcpyAsync(G.d_cnts, G.h_cnts.data(), (size_t)nb * ntypes * sizeof(int), cudaMemcpyHostToDevice, G.stream));
+        LVS_CK(cudaMemcpyAsync(G.d_boxes, G.h_boxes.data(), tot_boxes * sizeof(LvsGPUBox), cudaMemcpyHostToDevice, G.stream));
+        G.bll_ptr = p; G.nb = nb; G.ntypes = ntypes;
+    }
+    if (nfast > G.cap_fast) {   // fused stage region grew: re-instantiate later
+        if (G.graph_exec) { cudaGraphExecDestroy(G.graph_exec); G.graph_exec = nullptr; }
+        cudaFree(G.d_stage);
+        if (G.h_stage) cudaFreeHost(G.h_stage);
+        G.d_stage = nullptr; G.h_stage = nullptr;
+        G.cap_fast = nfast + 64;
+        LVS_CK(cudaMalloc((void**)&G.d_stage, STAGE_BRES_OFF
+                 + (size_t)ntypes * sizeof(int) + (size_t)G.cap_fast * sizeof(plp::FastBox)));
+        LVS_CK(cudaHostAlloc((void**)&G.h_stage, STAGE_BRES_OFF
+                 + (size_t)ntypes * sizeof(int) + (size_t)G.cap_fast * sizeof(plp::FastBox),
+                 cudaHostAllocDefault));
+    }
+    // Host side: ONE pinned staging write replaces v1's three H2D copies.
+    LvsGPUArgs* sa = (LvsGPUArgs*)G.h_stage;
+    sa->x = rs.x; sa->y = rs.y; sa->z = rs.z;
+    sa->mx = rs.mx; sa->my = rs.my; sa->mz = rs.mz;
+    sa->ntypes = ntypes; sa->nfast = nfast; sa->nb = nb;
+    unsigned char* pb = G.h_stage + STAGE_BRES_OFF;
+    memcpy(pb, bres.data(), (size_t)ntypes * sizeof(int));
+    memcpy(pb + (size_t)ntypes * sizeof(int), fast.data(), (size_t)nfast * sizeof(plp::FastBox));
+    const size_t stage_bytes = STAGE_BRES_OFF + (size_t)ntypes * sizeof(int)
+                             + (size_t)nfast * sizeof(plp::FastBox);
+    if (!G.ev0) { LVS_CK(cudaEventCreate(&G.ev0)); LVS_CK(cudaEventCreate(&G.ev1)); }
+    auto t1 = clk::now();
+    if (!G.graph_exec) {
+        // Capture once per device generation: every kernel parameter is a
+        // fixed device pointer (per-call scalars travel inside d_stage),
+        // so the graph replays without parameter updates.
+        cudaGraph_t graph = nullptr;
+        int grid = (nb + 255) / 256; if (grid > 8192) grid = 8192;
+        cudaStreamSynchronize(G.stream);   // capture needs a quiet stream (one-shot)
+        if (cudaStreamBeginCapture(G.stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            fprintf(stderr, "[lvsgpu] CAPTURE-BEGIN-ERR -> cpu fallback\n");
+            G.broken = true; return false;
+        }
+        lvs_admissible_kernel<<<grid, 256, 0, G.stream>>>(G.d_stage, G.d_blocks, G.d_cnts,
+                                                          G.d_boxes, G.d_bits);
+        cudaError_t ce = cudaStreamEndCapture(G.stream, &graph);
+        if (ce == cudaSuccess)
+            ce = cudaGraphInstantiate(&G.graph_exec, graph, (unsigned long long)0);
+        if (graph) cudaGraphDestroy(graph);
+        if (ce != cudaSuccess || !G.graph_exec) {
+            fprintf(stderr, "[lvsgpu] CAPTURE-ERR %s -> cpu fallback\n", cudaGetErrorString(ce));
+            G.graph_exec = nullptr; G.broken = true; return false;
         }
     }
-    if ((int)fast.size() > G.cap_fast) {
-        if (G.d_fast) cudaFree(G.d_fast);
-        G.cap_fast = (int)fast.size() + 256;
-        LVS_CK(cudaMalloc((void**)&G.d_fast, (size_t)G.cap_fast * sizeof(plp::FastBox)));
-    }
-    LVS_CK(cudaMemcpy(G.d_bres, bres.data(), (size_t)ntypes * sizeof(int), cudaMemcpyHostToDevice));
-    LVS_CK(cudaMemcpy(G.d_fast, fast.data(), (size_t)fast.size() * sizeof(plp::FastBox), cudaMemcpyHostToDevice));
-    G.h_bres.assign(bres.begin(), bres.end());
-    auto t1 = clk::now();
-    LvsGPUArgs a{rs.x, rs.y, rs.z, rs.mx, rs.my, rs.mz};
-    int grid = (nb + 255) / 256; if (grid > 8192) grid = 8192;
-    if (!G.ev0) { cudaEventCreate(&G.ev0); cudaEventCreate(&G.ev1); }
-    cudaEventRecord(G.ev0);
-    lvs_admissible_kernel<<<grid, 256>>>(a, G.d_bres, ntypes, G.d_blocks, G.d_cnts,
-                                         G.d_boxes, G.d_fast, (int)fast.size(), nb, G.d_bits);
+    cudaEventRecord(G.ev0, G.stream);
+    cudaMemcpyAsync(G.d_stage, G.h_stage, stage_bytes, cudaMemcpyHostToDevice, G.stream);
+    cudaGraphLaunch(G.graph_exec, G.stream);
+    cudaMemcpyAsync(G.h_bits, G.d_bits, (size_t)nb, cudaMemcpyDeviceToHost, G.stream);
+    cudaEventRecord(G.ev1, G.stream);
     cudaError_t le = cudaGetLastError();
-    cudaEventRecord(G.ev1);
     cudaEventSynchronize(G.ev1);
     if (le != cudaSuccess) { fprintf(stderr, "[lvsgpu] LAUNCH-ERR %s -> cpu fallback\n", cudaGetErrorString(le)); G.broken = true; return false; }
     float kms = 0; cudaEventElapsedTime(&kms, G.ev0, G.ev1);
-    G.h_bits.resize(nb);
-    LVS_CK(cudaMemcpy(G.h_bits.data(), G.d_bits, (size_t)nb, cudaMemcpyDeviceToHost));
+    bits.resize(nb);
+    memcpy(bits.data(), G.h_bits, (size_t)nb);
     auto t2 = clk::now();
     G.ncalls++; G.kernel_ms += kms;
     G.pack_ms += std::chrono::duration<double, std::milli>(t1 - t0).count()
                + std::chrono::duration<double, std::milli>(t2 - t1).count() - kms;
-    bits = G.h_bits;
     return true;
 }
 
