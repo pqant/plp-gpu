@@ -48,6 +48,15 @@ OFFLINE_M1 = 1.20          # buffer above the 1.14 WIN gate during selection
 WIN_M1 = 1.14              # final gate for the WIN claim
 CLASSES = ("BR5", "BR6", "BR7")
 CELL = os.environ.get("MOO_ARCHIVE_CELL", "f1.3-a500")
+# MOO_ARCHIVE_CELLS (comma-separated) merges several seed cells into one
+# candidate pool per instance (seed-union arms, e.g. lnst1s1..4). When unset,
+# behaviour is byte-identical to the single-CELL mode.
+CELLS = [c.strip() for c in
+         os.environ.get("MOO_ARCHIVE_CELLS", "").split(",") if c.strip()] \
+    or [CELL]
+LABEL = os.environ.get("MOO_ARCHIVE_LABEL",
+                       CELLS[0][1:] if len(CELLS) == 1
+                       else "-".join(c.split("-")[-1] for c in CELLS) + "-union")
 INST_DIR = os.path.join(PLP, "data", "instances_full")
 MOOP_DIR = os.path.join(HERE, "results_moop")
 ARCH_DIR = os.path.join(HERE, os.environ.get("MOO_ARCHIVE_TREE", "results_archive"))
@@ -111,38 +120,46 @@ def load_archives(cls):
     distinct=int) from the --archive dumps. Candidates failing the recomputed
     frozen predicate are dropped here (engine already dropped invalid ones)."""
     out = {}
-    for p in sorted(glob.glob(os.path.join(ARCH_DIR, cls, CELL, "*.json"))):
-        if os.path.getsize(p) < 2:
-            continue
-        name = os.path.basename(p)[:-5]
-        dims = read_container(name, [INST_DIR])
-        if dims is None:
-            print(f"!! missing instance file {name}", file=sys.stderr)
-            continue
-        L, W, H = dims
-        try:
-            dd = json.load(open(p))
-        except json.JSONDecodeError:
-            print(f"!! partial json (retry next pull): {name}", file=sys.stderr)
-            continue
-        r = (dd.get("rows") or [dd])[0]
-        if "volume_cm3" not in r:
-            continue
-        scale = 100.0 / (L * W * H)
-        raw = (scale * r["volume_cm3"], r.get("m1", 0.0), r.get("m2", 0.0),
-               c3_violations(dd["placements"]))
-        cands = []
-        for c in dd.get("cands", []):
-            fill = scale * c["v"]
-            if fill > 100.5:  # unit sanity: volume must be in cm3
-                print(f"!! candidate fill {fill:.1f} > 100 for {name} - "
-                      f"unit mismatch, aborting", file=sys.stderr)
-                sys.exit(2)
-            if c3_violations(c["placements"]) != 0:
+    for cell in CELLS:
+        for p in sorted(glob.glob(os.path.join(ARCH_DIR, cls, cell, "*.json"))):
+            if os.path.getsize(p) < 2:
                 continue
-            cands.append((fill, c["m1"], c["m2"], 0))
-        out[name] = {"raw": raw, "cands": cands,
-                     "distinct": dd.get("archive_distinct", len(cands))}
+            name = os.path.basename(p)[:-5]
+            dims = read_container(name, [INST_DIR])
+            if dims is None:
+                print(f"!! missing instance file {name}", file=sys.stderr)
+                continue
+            L, W, H = dims
+            try:
+                dd = json.load(open(p))
+            except json.JSONDecodeError:
+                print(f"!! partial json (retry next pull): {name}", file=sys.stderr)
+                continue
+            r = (dd.get("rows") or [dd])[0]
+            if "volume_cm3" not in r:
+                continue
+            scale = 100.0 / (L * W * H)
+            raw = (scale * r["volume_cm3"], r.get("m1", 0.0), r.get("m2", 0.0),
+                   c3_violations(dd["placements"]))
+            cands = []
+            for c in dd.get("cands", []):
+                fill = scale * c["v"]
+                if fill > 100.5:  # unit sanity: volume must be in cm3
+                    print(f"!! candidate fill {fill:.1f} > 100 for {name} - "
+                          f"unit mismatch, aborting", file=sys.stderr)
+                    sys.exit(2)
+                if c3_violations(c["placements"]) != 0:
+                    continue
+                cands.append((fill, c["m1"], c["m2"], 0))
+            prev = out.get(name)
+            if prev is None:
+                out[name] = {"raw": raw, "cands": cands,
+                             "distinct": dd.get("archive_distinct", len(cands))}
+            else:  # seed-union merge: pool candidates, keep best raw champion
+                prev["cands"].extend(cands)
+                if raw[0] > prev["raw"][0]:
+                    prev["raw"] = raw
+                prev["distinct"] += dd.get("archive_distinct", len(cands))
     return out
 
 
@@ -254,7 +271,7 @@ def main():
         if not arcs:
             pending.append(cls)
             continue
-        add_row(CELL[1:], {k: v["raw"] for k, v in arcs.items()})
+        add_row(LABEL, {k: v["raw"] for k, v in arcs.items()})
 
         names = sorted(arcs)
         fronts = []
