@@ -92,6 +92,14 @@ struct ScoreCfg {
     int seq_tenure = 20;        // LVS B2: circular tabu-list size (whole
                                 // sequences, no aspiration)
     int seq_seed = 0;           // LVS B2: seeded neighbor RNG (deterministic)
+    int val_phases = 0;         // LVS B3 (LVS_BRIEF.md): number of TSA-SEQ
+                                // search phases from the table-registered
+                                // phase parameter sets (0 = off; off keeps
+                                // every path byte-identical to the B2 build).
+                                // When > 0 the sequence block runs each phase
+                                // as an independent search: restart at the
+                                // initial sequence, empty tabu list, per-phase
+                                // nIter / nbhType / arrEvalMode (B3 below).
     struct ValOrient { int w, d, h; };
     std::vector<std::vector<ValOrient>> val_lib;  // per-type distinct
                                                   // orientations (B1 fits test)
@@ -1112,10 +1120,10 @@ void run_stage(const Instance& inst, const std::vector<Block>& Bll,
     // sequences (hashes) in a circular buffer, no aspiration. Neighborhoods:
     // large = fresh random index at a random position; small = cyclic +/-1 at
     // a fixed position. Round count is a FIXED budget (no wall-clock bound),
-    // so the whole block is deterministic under a seed; seq_rounds == 0
-    // keeps every path byte-identical (the B1 gate).
-    if (cfg && arch && score_on(cfg) && cfg->mode == 2 && cfg->seq_rounds > 0 &&
-        !best.placed.empty()) {
+    // so the whole block is deterministic under a seed; seq_rounds == 0 and
+    // val_phases == 0 keep every path byte-identical (the B1/B2 gates).
+    if (cfg && arch && score_on(cfg) && cfg->mode == 2 &&
+        (cfg->seq_rounds > 0 || cfg->val_phases > 0) && !best.placed.empty()) {
         const size_t maxarr = 16;        // ArrList cap (registered)
         const size_t widearr = 64;       // 1+2-arr analog list cap
         const int NBR = 12;              // neighbors per round (registered)
@@ -1123,7 +1131,9 @@ void run_stage(const Instance& inst, const std::vector<Block>& Bll,
                          0x2545F4914F6CDD1DULL;
         std::mt19937_64 rng(sbase);
         auto decode = [&](const std::vector<int>& ps, bool redeploy,
-                          std::vector<int>* caps_out) {
+                          std::vector<int>* caps_out,
+                          const ScoreCfg* ccfg = nullptr) {
+            const ScoreCfg* dcfg = ccfg ? ccfg : cfg;   // B3 per-phase override
             State s;
             s.bres.reserve(inst.items.size());
             for (const auto& it : inst.items) s.bres.push_back(it.qty);
@@ -1132,13 +1142,13 @@ void run_stage(const Instance& inst, const std::vector<Block>& Bll,
             size_t k = 0;
             while (!s.stk.empty()) {
                 RS rs = s.stk.back();
-                size_t n = gen_rs_blocklist(rs, s.bres, maxarr, Bll, s.fast, cands, cfg);
+                size_t n = gen_rs_blocklist(rs, s.bres, maxarr, Bll, s.fast, cands, dcfg);
                 if (n == 0) { s.stk.pop_back(); continue; }
                 int ia = (k < ps.size()) ? ps[k] : 0;
                 if (ia < 0 || (size_t)ia >= n) ia = 0;
                 const Block* bl = cands[ia];
                 if (redeploy && ia == 0) {   // 1+2-arr analog: the wider list
-                    size_t n2 = gen_rs_blocklist(rs, s.bres, widearr, Bll, s.fast, wide, cfg);
+                    size_t n2 = gen_rs_blocklist(rs, s.bres, widearr, Bll, s.fast, wide, dcfg);
                     if (n2 > 0) bl = wide[0];
                 }
                 s.stk.pop_back();
@@ -1162,7 +1172,7 @@ void run_stage(const Instance& inst, const std::vector<Block>& Bll,
         State s0 = decode(std::vector<int>(), false, &caps);
         record_and_emit(s0);
         const size_t len = caps.size();
-        if (len > 0) {
+        if (len > 0 && cfg->val_phases == 0) {
             // Seed at the emitted champion: replay the funnel and take, for
             // each stack-order space, the index of the block whose boxes all
             // sit exactly on the champion's placement (0 when no list entry
@@ -1242,6 +1252,118 @@ void run_stage(const Instance& inst, const std::vector<Block>& Bll,
                 record_and_emit(bestst);
             }
         }
+        if (len > 0 && cfg->val_phases > 0) {
+            // LVS B3 (LVS_BRIEF.md phase B3): phase-reset diversification.
+            // Runs the packing-sequence TSA as table-registered independent
+            // search phases: every phase restarts from the initial sequence
+            // (index 0 at all positions = the phase's basic-heuristic decode)
+            // with an empty tabu list, per-phase iteration count (nIter), one
+            // neighborhood type (nbhType: 0 large / 1 small) and the
+            // arrangement-list evaluation class (arrEvalMode: 0 = funnel
+            // order, 1 = the measured same-type competition mode --val-eval
+            // 4). Registered deviation notes (no native counterpart in this
+            // engine, kept as documented no-ops):
+            //   cutEvalMode  - the funnel has one deterministic partitioning
+            //                  variant, nothing to evaluate between variants.
+            //   maxArr       - table values 100/50 never bind: our ArrList
+            //                  cap is 16, so the top-maxArr list is a
+            //                  superset of ours.
+            //   aboveArr     - stacked placements come from the shared block
+            //                  library; no per-phase toggle exists.
+            //   phMinSupport - the engine ships a single 100%-support
+            //                  feasibility protocol (final_validate);
+            //                  per-phase support would change the comparison
+            //                  class.
+            // nbhDecrease is applied as registered: alternative arrangement
+            // indices at the change position stay within na/nbhDecrease of
+            // the current index. The B2 seq-rounds budget is superseded by
+            // the per-phase table budgets when phases are on. Determinism:
+            // fixed budgets, one seeded RNG continues across phases.
+            static const int ph_niter[6]   = {100, 20, 100, 100, 20, 100};
+            static const int ph_nbhtype[6] = {1, 0, 1, 1, 0, 1};   // 1 small, 0 large
+            static const int ph_arreval[6] = {1, 1, 1, 0, 1, 1};   // arrEvalMode
+            const int nbh_decrease = 3;                             // all phases
+            const int np = std::min(cfg->val_phases, 6);
+            const size_t tsz = (size_t)std::max(1, cfg->seq_tenure);
+            std::vector<unsigned long long> tablist(tsz, 0);
+            size_t thead = 0;
+            ScoreCfg pcfg = *cfg;            // B3: per-phase evaluation class
+            for (int ph = 0; ph < np; ph++) {
+                pcfg.val_eval = ph_arreval[ph] ? 4 : 0;
+                std::fill(tablist.begin(), tablist.end(), 0ULL);   // empty tabu
+                thead = 0;
+                std::vector<int> pcaps;                            // phase ArrList lengths
+                State init = decode(std::vector<int>(), false, &pcaps, &pcfg);
+                record_and_emit(init);
+                if (pcaps.empty()) continue;
+                std::vector<int> cur(pcaps.size(), 0);             // initial sequence
+                for (int r = 0; r < ph_niter[ph]; r++) {
+                    long long bestnv = -1;
+                    bool found = false;
+                    std::vector<int> bestseq;
+                    unsigned long long besth = 0;
+                    State bestst;
+                    auto attempt = [&](std::vector<int> nb) {
+                        const unsigned long long hh = seq_hash(nb);
+                        for (unsigned long long t : tablist)
+                            if (t == hh) return;                   // tabu, no aspiration
+                        State sa = decode(nb, false, nullptr, &pcfg);   // 1-arr
+                        State sb = decode(nb, true, nullptr, &pcfg);    // 1+2-arr
+                        if (std::max(sa.v, sb.v) > bestnv) {
+                            bestnv = std::max(sa.v, sb.v);
+                            found = true;
+                            bestseq = std::move(nb);
+                            besth = hh;
+                            bestst = (sb.v > sa.v) ? std::move(sb) : std::move(sa);
+                        }
+                    };
+                    if (ph_nbhtype[ph] == 1) {
+                        // small: fixed change position for this iteration,
+                        // cycling 0..npr-1; all allowed indices enumerated.
+                        const size_t p = (size_t)(r % (long long)pcaps.size());
+                        const int cap = std::max(1, pcaps[p]);
+                        const int curi = (p < cur.size()) ? cur[p] : 0;
+                        if (cap > 1) {
+                            const int half = std::max(1, cap / nbh_decrease);
+                            const int lo = std::max(0, curi - half);
+                            const int hi = std::min(cap - 1, curi + half);
+                            for (int ia = lo; ia <= hi; ia++) {
+                                if (ia == curi) continue;
+                                std::vector<int> nb = cur;
+                                if (nb.size() <= p) nb.resize(p + 1, 0);
+                                nb[p] = ia;
+                                attempt(std::move(nb));
+                            }
+                        }
+                    } else {
+                        // large: change position free; index drawn from the
+                        // nbhDecrease window around the current index.
+                        for (int q = 0; q < NBR; q++) {
+                            const size_t p = (size_t)(rng() % pcaps.size());
+                            const int cap = std::max(1, pcaps[p]);
+                            if (cap <= 1) continue;
+                            const int curi = (p < cur.size()) ? cur[p] : 0;
+                            const int half = std::max(1, cap / nbh_decrease);
+                            const int lo = std::max(0, curi - half);
+                            const int hi = std::min(cap - 1, curi + half);
+                            const int span = hi - lo;              // window minus self
+                            if (span <= 0) continue;
+                            int ia = lo + (int)(rng() % (unsigned)span);
+                            if (ia >= curi) ia++;                  // skip current index
+                            std::vector<int> nb = cur;
+                            if (nb.size() <= p) nb.resize(p + 1, 0);
+                            nb[p] = ia;
+                            attempt(std::move(nb));
+                        }
+                    }
+                    if (!found) break;                              // tabu-saturated
+                    tablist[thead] = besth;
+                    thead = (thead + 1) % tsz;
+                    cur = std::move(bestseq);
+                    record_and_emit(bestst);
+                }
+            }
+        }
     }
 }
 
@@ -1305,7 +1427,7 @@ int main(int argc, char** argv) {
             " [--rcl-seed N] [--rcl-theta F]"
             " [--lns-rounds N] [--lns-k K] [--lns-seed S] [--lns-effort E]"
             " [--val-eval N] [--seq-rounds N] [--seq-tenure T] [--seq-seed S]"
-            " [--json]\n",
+            " [--val-phases N] [--json]\n",
             argv[0]);
         return 1;
     }
@@ -1326,6 +1448,7 @@ int main(int argc, char** argv) {
     int lns_effort = 8;
     int val_eval_arg = 0;
     int seq_rounds_arg = 0, seq_tenure_arg = -1, seq_seed_arg = 0;
+    int val_phases_arg = 0;
     double band_arg = -1.0, emit_band_arg = -1.0, emit_m1_floor_arg = -1.0;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
@@ -1358,6 +1481,7 @@ int main(int argc, char** argv) {
         else if (a == "--seq-rounds") seq_rounds_arg = std::stoi(val("--seq-rounds"));
         else if (a == "--seq-tenure") seq_tenure_arg = std::stoi(val("--seq-tenure"));
         else if (a == "--seq-seed") seq_seed_arg = std::stoi(val("--seq-seed"));
+        else if (a == "--val-phases") val_phases_arg = std::stoi(val("--val-phases"));
         else if (a == "--debug-effort") dbg_effort = std::stoi(val("--debug-effort"));
         else if (a == "--json") as_json = true;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
@@ -1392,6 +1516,13 @@ int main(int argc, char** argv) {
         if (seq_tenure_arg > 0) cfg.seq_tenure = seq_tenure_arg;
         cfg.seq_seed = seq_seed_arg;
     }
+    if (val_phases_arg != 0) {                                                   // LVS B3 knob
+        if (val_phases_arg < 1 || val_phases_arg > 6) {
+            std::fprintf(stderr, "error: --val-phases expects 1..6\n");
+            return 3;
+        }
+        cfg.val_phases = val_phases_arg;
+    }
 
     Instance inst;
     try {
@@ -1402,7 +1533,7 @@ int main(int argc, char** argv) {
     }
 
     cfg.L = inst.L; cfg.W = inst.W; cfg.V = 1LL * inst.L * inst.W * inst.H;
-    if (cfg.val_eval > 0) {          // LVS B1: per-type distinct orientations
+    if (cfg.val_eval > 0 || cfg.val_phases > 0) {   // LVS B1/B3: per-type distinct orientations
         for (size_t t = 0; t < inst.items.size(); t++) {
             std::set<long long> seen;
             std::vector<stack::ScoreCfg::ValOrient> lib;
@@ -1483,9 +1614,9 @@ int main(int argc, char** argv) {
                          " t=%.1fs bl1=%zu bl2=%zu scoring=%s\n",
                  inst_path.c_str(), r.n_boxes, fill, r.m1, r.m2,
                  (long long)r.n_passes, el, simple.size(), gp.size(), scoring.c_str());
-    if (cfg.val_eval > 0 || cfg.seq_rounds > 0)
-        std::fprintf(stderr, "[lvs] %s val_eval=%d seq_rounds=%d\n", inst_path.c_str(),
-                     cfg.val_eval, cfg.seq_rounds);
+    if (cfg.val_eval > 0 || cfg.seq_rounds > 0 || cfg.val_phases > 0)
+        std::fprintf(stderr, "[lvs] %s val_eval=%d seq_rounds=%d val_phases=%d\n",
+                     inst_path.c_str(), cfg.val_eval, cfg.seq_rounds, cfg.val_phases);
 
     std::string out_js = to_json(r);
     if (arch_on) {
