@@ -29,6 +29,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <unordered_set>
 
 namespace plp {
 namespace stack {
@@ -434,13 +435,19 @@ bool bres_empty(const State& s) {
 // floor (z == 0) or 100% + flush on tops of already-placed / lower in-block
 // boxes. Boxes are tested bottom-up so in-block stacking validates too.
 bool block_supported(const Block& bl, const RS& rs, const std::vector<plp::FastBox>& fast) {
-    std::vector<BoxInBlock> bs = bl.boxes;
+    // cp-222 alloc cleanup (LVS_BRIEF priority plan step 1, CPU-only): the two
+    // scratch buffers persist across calls (single-threaded process; the only
+    // caller is gen_rs_blocklist's admissible check, never re-entered). Sort
+    // comparator and iteration order unchanged: byte-ident.
+    static std::vector<BoxInBlock> bs;
+    static std::vector<plp::FastBox> tmp;
+    bs = bl.boxes;
     std::sort(bs.begin(), bs.end(), [](const BoxInBlock& a, const BoxInBlock& b) {
         if (a.z != b.z) return a.z < b.z;
         if (a.y != b.y) return a.y < b.y;
         return a.x < b.x;
     });
-    std::vector<plp::FastBox> tmp;
+    tmp.clear();
     for (const auto& q : bs) {
         int x = rs.x + q.x, y = rs.y + q.y, z = rs.z + q.z;
         long long s = 0;
@@ -558,7 +565,10 @@ size_t gen_rs_blocklist(const RS& rs, const std::vector<int>& bres, size_t no_su
     // the funnel order, so the whole step is deterministic.
     if (cfg && cfg->val_eval && out.size() > 1) {
         struct ValCand { const Block* b; long long loss, eff; };
-        std::vector<ValCand> v;
+        // cp-222 alloc cleanup: persistent scratch (gen_rs_blocklist is never
+        // nested); cleared before each use.
+        static std::vector<ValCand> v;
+        v.clear();
         v.reserve(out.size());
         for (const Block* b : out) {
             ValCand c; c.b = b; c.loss = 0; c.eff = 0;
@@ -579,16 +589,24 @@ size_t gen_rs_blocklist(const RS& rs, const std::vector<int>& bres, size_t no_su
                     if (b.cnt[i] > 0) { t = (int)i; n++; }
                 return n == 1 ? t : -1;      // mixed-type blocks never group
             };
-            std::map<int, std::vector<size_t>> slots;
+            // cp-222 alloc cleanup: type-indexed persistent scratch vectors
+            // replace the per-call std::map (per-node allocations). The map
+            // iterated keys ascending; iterating t ascending is identical.
+            static std::vector<std::vector<size_t>> slots;
+            const size_t ntypes = bres.size();
+            if (slots.size() != ntypes) slots.resize(ntypes);
+            for (auto& sl : slots) sl.clear();
             for (size_t k = 0; k < v.size(); k++) {
                 int t = type_of(*v[k].b);
-                if (t >= 0) slots[t].push_back(k);
+                if (t >= 0 && (size_t)t < ntypes) slots[t].push_back(k);
             }
             const bool vf = cfg->val_eval == 4;
-            for (auto& kv : slots) {
-                std::vector<size_t> idx = kv.second;    // slot positions
+            static std::vector<size_t> idx, order;
+            static std::vector<const Block*> ptrs;
+            for (auto& sl : slots) {
+                idx = sl;                               // slot positions
                 if (idx.size() < 2) continue;
-                std::vector<size_t> order = idx;        // ranked candidate order
+                order = idx;                            // ranked candidate order
                 std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
                     const ValCand& x = v[a]; const ValCand& y = v[b];
                     if (vf && x.b->vol != y.b->vol) return x.b->vol > y.b->vol;
@@ -597,7 +615,7 @@ size_t gen_rs_blocklist(const RS& rs, const std::vector<int>& bres, size_t no_su
                     if (!vf && x.b->vol != y.b->vol) return x.b->vol > y.b->vol;
                     return false;
                 });
-                std::vector<const Block*> ptrs;
+                ptrs.clear();
                 ptrs.reserve(order.size());
                 for (size_t k : order) ptrs.push_back(v[k].b);
                 std::sort(idx.begin(), idx.end());
@@ -632,7 +650,8 @@ size_t gen_rs_blocklist(const RS& rs, const std::vector<int>& bres, size_t no_su
         static uint64_t rcl_call = 0;
         const long long tv = out.front()->vol;
         const long long thr = (long long)((double)tv * (1.0 - cfg->rcl_theta));
-        std::vector<const Block*> pool;
+        static std::vector<const Block*> pool;   // cp-222 alloc cleanup
+        pool.clear();
         const size_t cap = 8 * no_succ + 64;
         for (const Block* b : out) pool.push_back(b);
         for (; i < Bll.size() && Bll[i].vol >= thr && pool.size() < cap; i++)
@@ -691,7 +710,9 @@ void restore_state(State& s, const RS& rs, const Block& bl, int pushed) {
 // complete_solution: greedy largest-block fill until the stack is
 // empty or the stock is exhausted.
 void complete_solution(State& s, const std::vector<Block>& Bll, const ScoreCfg* cfg = nullptr) {
-    std::vector<const Block*> cands;
+    // cp-222 alloc cleanup: persistent scratch (calls are sequential, never
+    // nested; gen_rs_blocklist below never re-enters this function).
+    static std::vector<const Block*> cands;
     while (!s.stk.empty() && !bres_empty(s)) {
         RS rs = s.stk.back();
         s.stk.pop_back();
@@ -736,9 +757,15 @@ struct Ctx {
     double stmpbest_r = -1.0, ptmpbest_r = -1.0;
 };
 
+// cp-222 alloc cleanup: per-depth candidate buffers (cbuf[no_add]) are owned
+// by find_best_block instead of being heap-allocated per recursive call.
+// Frames at level d read only cbuf[d] while deeper frames use d+1.., and the
+// bypass branch (nbl == 0) re-enters at the same level before its own read,
+// so sharing by depth is safe. Depth bound: total_add_blocks cap 6.
 void extend_solution(State& stmp, int max_add, int no_add, size_t ns,
                      const std::vector<Block>& Bll, Ctx& ctx,
-                     const Block* first_bl, const ScoreCfg* cfg = nullptr) {
+                     const Block* first_bl, const ScoreCfg* cfg,
+                     std::vector<const Block*>* cbuf) {
     if (stmp.stk.empty() || bres_empty(stmp) || no_add == max_add) {
         State sc = stmp;
         complete_solution(sc, Bll, cfg);
@@ -776,12 +803,12 @@ void extend_solution(State& stmp, int max_add, int no_add, size_t ns,
         }
         return;
     }
-    std::vector<const Block*> cands;
+    std::vector<const Block*>& cands = cbuf[no_add];
     RS top = stmp.stk.back();
     size_t nbl = gen_rs_blocklist(top, stmp.bres, ns, Bll, stmp.fast, cands, cfg);
     if (nbl == 0) {                       // bypass unfillable residual space
         stmp.stk.pop_back();
-        extend_solution(stmp, max_add, no_add, ns, Bll, ctx, first_bl, cfg);
+        extend_solution(stmp, max_add, no_add, ns, Bll, ctx, first_bl, cfg, cbuf);
         stmp.stk.push_back(top);
         return;
     }
@@ -793,14 +820,19 @@ void extend_solution(State& stmp, int max_add, int no_add, size_t ns,
         // expansion of the FIRST phase (first_bl == nullptr). Phase j >= 2
         // starts from stmpbest whose path already carries it.
         extend_solution(stmp, max_add, no_add + 1, ns, Bll, ctx,
-                        (no_add == 0 && first_bl == nullptr) ? b : first_bl, cfg);
+                        (no_add == 0 && first_bl == nullptr) ? b : first_bl, cfg, cbuf);
         restore_state(stmp, rs, *b, pushed);
     }
 }
 
 // All ordered partitions (compositions) of ta, coarse-to-fine (l asc,
 // numeric within l) - mirrors the registered coarse-to-fine partition order.
-std::vector<std::vector<int>> compositions(int ta) {
+const std::vector<std::vector<int>>& compositions(int ta) {
+    // cp-222 alloc cleanup: the partition list depends on ta alone
+    // (1..6 from total_add_blocks); cached per ta, order unchanged.
+    static std::vector<std::vector<std::vector<int>>> cache(7);
+    static std::vector<char> done(7, 0);
+    if (done[ta]) return cache[ta];
     std::vector<std::vector<int>> res;
     int cuts = ta - 1;
     std::vector<int> masks(1 << std::max(0, cuts));
@@ -820,14 +852,20 @@ std::vector<std::vector<int>> compositions(int ta) {
         parts.push_back(cur);
         res.push_back(std::move(parts));
     }
-    return res;
+    cache[ta] = std::move(res);
+    done[ta] = 1;
+    return cache[ta];
 }
 
 // find_best_block: returns the best block for the top residual space, or
 // nullptr when none fits (nbl = 0 special case). s is pure input (paper).
 const Block* find_best_block(const State& s, int effort, int min_ns,
                              const std::vector<Block>& Bll, const ScoreCfg* cfg = nullptr) {
-    std::vector<const Block*> cands;
+    // cp-222 alloc cleanup: persistent scratch + per-depth buffer set handed
+    // to extend_solution. Only caller is run_stage's sequential loops, so
+    // find_best_block is never nested.
+    static std::vector<const Block*> cands;
+    static std::vector<const Block*> cbuf[8];
     size_t nbl = gen_rs_blocklist(s.stk.back(), s.bres, 2, Bll, s.fast, cands, cfg);
     if (nbl == 0) return nullptr;
     if (nbl == 1) return cands[0];
@@ -844,7 +882,7 @@ const Block* find_best_block(const State& s, int effort, int min_ns,
             ctx.stmpbest_first = part_first;
             ctx.stmpbest_r = -1.0;
             size_t ns = (size_t)successors(effort, dj, min_ns);
-            extend_solution(stmp, dj, 0, ns, Bll, ctx, part_first, cfg);
+            extend_solution(stmp, dj, 0, ns, Bll, ctx, part_first, cfg, cbuf);
             stmp = ctx.stmpbest;
             part_first = ctx.stmpbest_first;
         }
@@ -889,7 +927,7 @@ struct Archive {
     int prune_at = 512;
     long long seq = 0;
     long long distinct_total = 0;
-    std::set<unsigned long long> seen;
+    std::unordered_set<unsigned long long> seen;  // cp-222: membership only (insert/clear)
     std::vector<ArchItem> items;
 
     static unsigned long long hash_placed(const std::vector<plp::PlacedBox>& p) {
