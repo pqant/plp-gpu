@@ -1043,8 +1043,15 @@ void run_stage(const Instance& inst, const std::vector<Block>& Bll,
     // lost because every round still flows through record_and_emit (GO4
     // archive records all distinct states, GO3 keeps the best-so-far
     // emission) - the archive is a superset of the LNS build's archive.
+    // BUDGET (cp-217): unlike the LNS block (which keeps the original shared
+    // t0 guard so the md5-locked LNS semantics stay intact), TABU measures
+    // its OWN window: t_tabu0 is recorded at block entry and the per-round
+    // break uses now - t_tabu0. With the old shared guard an LNS block that
+    // exhausted the shared stage_limit*2 budget made TABU break at round 0
+    // (zero contribution). tabu_rounds == 0 never reaches this block.
     if (cfg && arch && score_on(cfg) && cfg->mode == 2 && cfg->tabu_rounds > 0 &&
         !best.placed.empty()) {
+        const double t_tabu0 = now_s();  // per-block budget clock (cp-217)
         const size_t ntypes = inst.items.size();
         const int eff = cfg->tabu_effort > 0 ? cfg->tabu_effort : 8;
         const int tenure = std::max(1, cfg->tabu_tenure);
@@ -1061,7 +1068,7 @@ void run_stage(const Instance& inst, const std::vector<Block>& Bll,
         g_tabu_on = true;
         g_tabu_until.clear();
         for (int r = 0; r < cfg->tabu_rounds; r++) {
-            if (now_s() - t0 > stage_limit * 2.0) break;  // bound total runtime
+            if (now_s() - t_tabu0 > stage_limit * 2.0) break;  // own window
             if (cur.placed.empty()) break;  // degenerate guard: never descend
                                             // from an empty packing
             g_tabu_round = r + 1;
