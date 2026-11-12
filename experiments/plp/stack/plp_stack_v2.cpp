@@ -1707,6 +1707,24 @@ bool final_validate(const std::vector<plp::PlacedBox>& placed, int L, int W, int
 
 int main(int argc, char** argv) {
     using namespace plp;
+    {   // FP-CONTRACT GUARD (v2): results must not depend on whether the
+        // compiler fuses a*b+c into one FMA (aarch64 GCC defaults to
+        // -ffp-contract=fast even with -std=c++17; fusion decisions vary with
+        // inlining and compiler version, so the last bit of score_reward /
+        // banded_better inputs - and through tie-breaks the search path -
+        // would depend on the build). Build with -ffp-contract=off.
+        // 1+2^-30 and 1-2^-30: exact product 1-2^-60 rounds to 1.0, so the
+        // separately rounded sum is 0 while a fused one is -2^-60.
+        volatile double ga = 1.0 + 0x1p-30, gb = 1.0 - 0x1p-30, gc = -1.0;
+        volatile double gp = ga * gb;
+        const double sep = gp + gc;
+        const double maybe_fused = ga * gb + gc;
+        if (maybe_fused != sep) {
+            std::fprintf(stderr, "FATAL: built with FP contraction (FMA fusion); "
+                                 "rebuild with -ffp-contract=off\n");
+            return 4;
+        }
+    }
     if (argc < 2) {
         std::fprintf(stderr,
             "usage: %s <instance> [--tlimit 600] [--min-fr 98] [--max-bl 2000]"
