@@ -22,6 +22,7 @@
 // Build (macOS/Linux): g++ -O3 -std=c++17 plp_stack_val.cpp -o plp_stack_val
 #include "../gpu/plp_common.hpp"
 #include "plp_rollout_core.h"
+#include "plp_rollout_warp.h"
 
 // V2 Part 2 GPU API (global namespace; implemented in plp_rollout_gpu.cu).
 #ifdef PLP_GPU
@@ -33,6 +34,11 @@ int eval(const plpcore::CCfg& C, const plpcore::CRoot& R, int cap_np, int cap_st
          const uint64_t* keys, const unsigned* off, const int* nops, int nleaves,
          const plpcore::COp* ops, unsigned nops_total, long long* vc, double* rc,
          char* msg, size_t msglen);
+// V2 Part 3: same contract as eval(), one WARP per leaf (plpwarp::w_eval_leaf)
+int evalw(const plpcore::CCfg& C, const plpcore::CRoot& R, int cap_np, int cap_stk, int cap_list,
+          const uint64_t* keys, const unsigned* off, const int* nops, int nleaves,
+          const plpcore::COp* ops, unsigned nops_total, long long* vc, double* rc,
+          char* msg, size_t msglen);
 }
 #endif
 
@@ -120,6 +126,10 @@ struct ScoreCfg {
                                 // 1 batch (enumerate -> evaluate -> reduce),
                                 // 2 batch with evaluation in REVERSE order
                                 // (order-independence proof; same output)
+                                // 3 core / 4 core-check (shared core, CPU)
+                                // 5 gpu / 6 gpu-check (thread per leaf)
+                                // 7 warp / 8 warp-check (warp core, CPU emu)
+                                // 9 gpu-warp / 10 gpu-warp-check (warp per leaf)
     struct ValOrient { int w, d, h; };
     std::vector<std::vector<ValOrient>> val_lib;  // per-type distinct
                                                   // orientations (B1 fits test)
@@ -1124,8 +1134,10 @@ static void v2_run_phase(State& stmp, int dj, size_t ns, const std::vector<Block
         dst[li].vc = sc.v;
         dst[li].rc = score_on(cfg) ? score_reward(sc.placed, *cfg) : -1.0;
     };
-    // Shared rollout core on the host (exact code that runs on the GPU)
-    auto eval_core = [&](std::vector<LeafOut>& dst) {
+    // Shared rollout core on the host (exact code that runs on the GPU).
+    // warp = true: the warp-cooperative core (plp_rollout_warp.h) in its
+    // serial host emulation - same batch decomposition as the GPU warp kernel.
+    auto eval_core = [&](std::vector<LeafOut>& dst, bool warp) {
         CoreListHost& H = core_list(Bll, *cfg);
         const plpcore::CCfg C = core_cfg(*cfg, stmp.bres.size());
         const plpcore::CRoot R = core_root(stmp);
@@ -1145,8 +1157,11 @@ static void v2_run_phase(State& stmp, int dj, size_t ns, const std::vector<Block
         const plpcore::COp* OPS = reinterpret_cast<const plpcore::COp*>(g_ops.data());
         for (size_t li = 0; li < leaves.size(); li++) {
             long long vc = 0; double rc = -1.0;
-            const int e = plpcore::core_eval_leaf(H.view, C, R, OPS + leaves[li].off,
-                                                   leaves[li].nops, leaves[li].key, S, &vc, &rc);
+            const int e = warp
+                ? plpwarp::w_eval_leaf(H.view, C, R, OPS + leaves[li].off,
+                                       leaves[li].nops, leaves[li].key, S, &vc, &rc)
+                : plpcore::core_eval_leaf(H.view, C, R, OPS + leaves[li].off,
+                                          leaves[li].nops, leaves[li].key, S, &vc, &rc);
             if (e) {
                 std::fprintf(stderr, "FATAL: v2 core rollout error %d (%s) at leaf %zu\n",
                              e, core_err_name(e), li);
@@ -1156,7 +1171,7 @@ static void v2_run_phase(State& stmp, int dj, size_t ns, const std::vector<Block
         }
     };
 #ifdef PLP_GPU
-    auto eval_gpu = [&](std::vector<LeafOut>& dst) {
+    auto eval_gpu = [&](std::vector<LeafOut>& dst, bool warp) {
         CoreListHost& H = core_list(Bll, *cfg);
         char msg[512] = {0};
         if (plpgpu::set_list(H.base, H.view, (unsigned)H.ct.size(), (unsigned)H.box.size(),
@@ -1178,9 +1193,10 @@ static void v2_run_phase(State& stmp, int dj, size_t ns, const std::vector<Block
         for (size_t li = 0; li < nl; li++) {
             keys[li] = leaves[li].key; offs[li] = leaves[li].off; nops[li] = leaves[li].nops;
         }
-        if (plpgpu::eval(C, R, cap_np, cap_stk, cap_list, keys.data(), offs.data(), nops.data(),
-                         (int)nl, reinterpret_cast<const plpcore::COp*>(g_ops.data()),
-                         (unsigned)g_ops.size(), vcs.data(), rcs.data(), msg, sizeof msg)) {
+        auto* gev = warp ? &plpgpu::evalw : &plpgpu::eval;
+        if (gev(C, R, cap_np, cap_stk, cap_list, keys.data(), offs.data(), nops.data(),
+                (int)nl, reinterpret_cast<const plpcore::COp*>(g_ops.data()),
+                (unsigned)g_ops.size(), vcs.data(), rcs.data(), msg, sizeof msg)) {
             std::fprintf(stderr, "FATAL: v2 gpu eval: %s\n", msg);
             std::exit(5);
         }
@@ -1205,20 +1221,34 @@ static void v2_run_phase(State& stmp, int dj, size_t ns, const std::vector<Block
     };
     switch (cfg->v2_eval) {
         case 2: for (size_t li = leaves.size(); li-- > 0;) eval_one(li, outs); break;
-        case 3: eval_core(outs); break;
+        case 3: eval_core(outs, false); break;
         case 4:
             for (size_t li = 0; li < leaves.size(); li++) eval_one(li, outs);
             outs2.assign(leaves.size(), LeafOut{0, -1.0});
-            eval_core(outs2);
+            eval_core(outs2, false);
             check(outs, outs2, "core");
             break;
+        case 7: eval_core(outs, true); break;
+        case 8:
+            for (size_t li = 0; li < leaves.size(); li++) eval_one(li, outs);
+            outs2.assign(leaves.size(), LeafOut{0, -1.0});
+            eval_core(outs2, true);
+            check(outs, outs2, "warp");
+            break;
 #ifdef PLP_GPU
-        case 5: eval_gpu(outs); break;
+        case 5: eval_gpu(outs, false); break;
         case 6:
             for (size_t li = 0; li < leaves.size(); li++) eval_one(li, outs);
             outs2.assign(leaves.size(), LeafOut{0, -1.0});
-            eval_gpu(outs2);
+            eval_gpu(outs2, false);
             check(outs, outs2, "gpu");
+            break;
+        case 9: eval_gpu(outs, true); break;
+        case 10:
+            for (size_t li = 0; li < leaves.size(); li++) eval_one(li, outs);
+            outs2.assign(leaves.size(), LeafOut{0, -1.0});
+            eval_gpu(outs2, true);
+            check(outs, outs2, "gpu-warp");
             break;
 #endif
         default: for (size_t li = 0; li < leaves.size(); li++) eval_one(li, outs); break;
@@ -2015,12 +2045,17 @@ int main(int argc, char** argv) {
             else if (m == "core-check") v2_eval_arg = 4;
             else if (m == "gpu") v2_eval_arg = 5;
             else if (m == "gpu-check") v2_eval_arg = 6;
+            else if (m == "warp") v2_eval_arg = 7;
+            else if (m == "warp-check") v2_eval_arg = 8;
+            else if (m == "gpu-warp") v2_eval_arg = 9;
+            else if (m == "gpu-warp-check") v2_eval_arg = 10;
             else {
-                std::fprintf(stderr, "error: --v2-eval inline|batch|batch-reverse|core|core-check|gpu|gpu-check\n");
+                std::fprintf(stderr, "error: --v2-eval inline|batch|batch-reverse|core|core-check|gpu|gpu-check"
+                                     "|warp|warp-check|gpu-warp|gpu-warp-check\n");
                 return 3;
             }
 #ifndef PLP_GPU
-            if (v2_eval_arg >= 5) {
+            if (v2_eval_arg == 5 || v2_eval_arg == 6 || v2_eval_arg == 9 || v2_eval_arg == 10) {
                 std::fprintf(stderr, "error: --v2-eval %s needs the GPU build (-DPLP_GPU)\n", m.c_str());
                 return 3;
             }
@@ -2063,7 +2098,7 @@ int main(int argc, char** argv) {
         return 3;
     }
 #ifdef PLP_GPU
-    if (v2_eval_arg >= 5) {
+    if (v2_eval_arg == 5 || v2_eval_arg == 6 || v2_eval_arg == 9 || v2_eval_arg == 10) {
         char msg[512] = {0};
         if (plpgpu::init(msg, sizeof msg)) {
             std::fprintf(stderr, "FATAL: v2 gpu init: %s\n", msg);
@@ -2185,9 +2220,10 @@ int main(int argc, char** argv) {
                          " t=%.1fs bl1=%zu bl2=%zu scoring=%s\n",
                  inst_path.c_str(), r.n_boxes, fill, r.m1, r.m2,
                  (long long)r.n_passes, el, simple.size(), gp.size(), scoring.c_str());
-    if (cfg.v2_eval == 4 || cfg.v2_eval == 6)
+    if (cfg.v2_eval == 4 || cfg.v2_eval == 6 || cfg.v2_eval == 8 || cfg.v2_eval == 10)
         std::fprintf(stderr, "[v2check] mode=%s leaves_compared=%llu mismatches=0\n",
-                     cfg.v2_eval == 4 ? "core" : "gpu", stack::g_v2chk_leaves);
+                     cfg.v2_eval == 4 ? "core" : cfg.v2_eval == 6 ? "gpu"
+                     : cfg.v2_eval == 8 ? "warp" : "gpu-warp", stack::g_v2chk_leaves);
     std::fprintf(stderr, "[v2] %s v2=%d v2_eval=%d it1=%lld it2=%lld iters1=%lld iters2=%lld lns_nocap=%d\n",
                  inst_path.c_str(), cfg.v2, cfg.v2_eval, (long long)it1, (long long)it2,
                  iters1_arg, iters2_arg, (int)lns_nocap);

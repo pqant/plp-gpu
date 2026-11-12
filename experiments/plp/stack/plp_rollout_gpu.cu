@@ -1,9 +1,13 @@
-// plp_rollout_gpu.cu - V2 Part 2: GPU evaluation of v2 leaf rollouts.
+// plp_rollout_gpu.cu - V2 Part 2+3: GPU evaluation of v2 leaf rollouts.
 //
-// One CUDA thread evaluates one leaf with plpcore::core_eval_leaf - the SAME
-// source the CPU build runs for --v2-eval core / core-check (shared header
-// plp_rollout_core.h). This file only moves data and launches; it contains no
-// search logic of its own.
+// eval():  one CUDA thread evaluates one leaf with plpcore::core_eval_leaf -
+//          the SAME source the CPU build runs for --v2-eval core / core-check
+//          (shared header plp_rollout_core.h).
+// evalw(): (Part 3) one WARP evaluates one leaf with plpwarp::w_eval_leaf -
+//          the SAME source the CPU build emulates for --v2-eval warp /
+//          warp-check (plp_rollout_warp.h). 32 lanes split the support scans
+//          and the metric loops; results are bit-identical to eval().
+// This file only moves data and launches; it contains no search logic.
 //
 // Build (Spark, GB10 sm_121):
 //   nvcc -O3 -std=c++17 -arch=sm_121 --fmad=false -Xcompiler -ffp-contract=off \
@@ -22,6 +26,7 @@
 #include <chrono>
 #include <cstdlib>
 #include "plp_rollout_core.h"
+#include "plp_rollout_warp.h"
 
 using namespace plpcore;
 
@@ -63,6 +68,33 @@ __global__ void k_eval(CList L, CCfg C, CRoot R,
     vc[tid] = v; rc[tid] = r; errv[tid] = e;
 }
 
+// One warp per leaf (Part 3). blockDim.x must be a multiple of 32; every
+// lane of a warp takes the same leaf, so the early return is warp-uniform.
+__global__ void k_evalw(CList L, CCfg C, CRoot R,
+                        const uint64_t* __restrict__ keys, const unsigned* __restrict__ off,
+                        const int* __restrict__ nops, const COp* __restrict__ ops, int nleaves,
+                        char* scratch, Lay lay, int cap_np, int cap_stk, int cap_list,
+                        long long* vc, double* rc, int* errv) {
+    const long long gt = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int leaf = (int)(gt >> 5);
+    if (leaf >= nleaves) return;
+    char* base = scratch + (size_t)leaf * lay.stride;
+    CState s;
+    s.placed = reinterpret_cast<CPlaced*>(base);
+    s.fast = reinterpret_cast<CFast*>(base + lay.o_fast);
+    s.np = 0; s.cap_np = cap_np;
+    s.stk = reinterpret_cast<CRS*>(base + lay.o_stk);
+    s.nstk = 0; s.cap_stk = cap_stk;
+    s.bres = reinterpret_cast<int*>(base + lay.o_bres);
+    s.v = 0;
+    s.out = reinterpret_cast<int*>(base + lay.o_out);
+    s.pool = reinterpret_cast<int*>(base + lay.o_pool);
+    s.cap_list = cap_list;
+    long long v = 0; double r = -1.0;
+    const int e = plpwarp::w_eval_leaf(L, C, R, ops + off[leaf], nops[leaf], keys[leaf], s, &v, &r);
+    if ((threadIdx.x & 31u) == 0) { vc[leaf] = v; rc[leaf] = r; errv[leaf] = e; }
+}
+
 struct Buf {
     void* p = nullptr; size_t cap = 0;
 };
@@ -82,12 +114,16 @@ struct GState {
     CList dev;
     Buf rp, rf, rs, rb, keys, offs, nops, ops, vc, rc, err, scratch;
     long long calls = 0, leaves = 0; double ms = 0.0;
+    long long wcalls = 0, wleaves = 0; double wms = 0.0;
 } g;
 
 void stats_exit() {
     if (g.calls)
         std::fprintf(stderr, "[v2gpu] calls=%lld leaves=%lld gpu_ms=%.1f\n",
                      g.calls, g.leaves, g.ms);
+    if (g.wcalls)
+        std::fprintf(stderr, "[v2gpu] warp calls=%lld leaves=%lld gpu_ms=%.1f\n",
+                     g.wcalls, g.wleaves, g.wms);
 }
 
 #define GCK(call) do { cudaError_t _e = (call); if (_e != cudaSuccess) { \
@@ -101,6 +137,11 @@ cudaError_t up(Buf& b, const T* h, size_t count) {
     if (count) e = cudaMemcpy(b.p, h, count * sizeof(T), cudaMemcpyHostToDevice);
     return e;
 }
+
+int eval_impl(bool warp, const CCfg& C, const CRoot& R, int cap_np, int cap_stk, int cap_list,
+              const uint64_t* keys, const unsigned* off, const int* nops, int nleaves,
+              const COp* ops, unsigned nops_total, long long* vc, double* rc,
+              char* msg, size_t msglen);
 
 }  // namespace
 
@@ -165,6 +206,26 @@ int eval(const CCfg& C, const CRoot& R, int cap_np, int cap_stk, int cap_list,
          const uint64_t* keys, const unsigned* off, const int* nops, int nleaves,
          const COp* ops, unsigned nops_total, long long* vc, double* rc,
          char* msg, size_t msglen) {
+    return eval_impl(false, C, R, cap_np, cap_stk, cap_list, keys, off, nops, nleaves,
+                     ops, nops_total, vc, rc, msg, msglen);
+}
+
+int evalw(const CCfg& C, const CRoot& R, int cap_np, int cap_stk, int cap_list,
+          const uint64_t* keys, const unsigned* off, const int* nops, int nleaves,
+          const COp* ops, unsigned nops_total, long long* vc, double* rc,
+          char* msg, size_t msglen) {
+    return eval_impl(true, C, R, cap_np, cap_stk, cap_list, keys, off, nops, nleaves,
+                     ops, nops_total, vc, rc, msg, msglen);
+}
+
+}  // namespace plpgpu
+
+namespace {
+
+int eval_impl(bool warp, const CCfg& C, const CRoot& R, int cap_np, int cap_stk, int cap_list,
+              const uint64_t* keys, const unsigned* off, const int* nops, int nleaves,
+              const COp* ops, unsigned nops_total, long long* vc, double* rc,
+              char* msg, size_t msglen) {
     if (!g.inited || g.ident == nullptr) { std::snprintf(msg, msglen, "eval before init/set_list"); return 1; }
     if (nleaves <= 0) return 0;
     const auto t0 = std::chrono::steady_clock::now();
@@ -195,11 +256,20 @@ int eval(const CCfg& C, const CRoot& R, int cap_np, int cap_stk, int cap_list,
     lay.stride = al16(o);
     GCK(ensure(g.scratch, lay.stride * nl));
     const int blk = 128;
-    const int grid = (nleaves + blk - 1) / blk;
-    k_eval<<<grid, blk>>>(g.dev, C, dr, (const uint64_t*)g.keys.p, (const unsigned*)g.offs.p,
-                          (const int*)g.nops.p, (const COp*)g.ops.p, nleaves,
-                          (char*)g.scratch.p, lay, cap_np, cap_stk, cap_list,
-                          (long long*)g.vc.p, (double*)g.rc.p, (int*)g.err.p);
+    if (!warp) {
+        const int grid = (nleaves + blk - 1) / blk;
+        k_eval<<<grid, blk>>>(g.dev, C, dr, (const uint64_t*)g.keys.p, (const unsigned*)g.offs.p,
+                              (const int*)g.nops.p, (const COp*)g.ops.p, nleaves,
+                              (char*)g.scratch.p, lay, cap_np, cap_stk, cap_list,
+                              (long long*)g.vc.p, (double*)g.rc.p, (int*)g.err.p);
+    } else {
+        const long long threads = (long long)nleaves * 32;
+        const int grid = (int)((threads + blk - 1) / blk);
+        k_evalw<<<grid, blk>>>(g.dev, C, dr, (const uint64_t*)g.keys.p, (const unsigned*)g.offs.p,
+                               (const int*)g.nops.p, (const COp*)g.ops.p, nleaves,
+                               (char*)g.scratch.p, lay, cap_np, cap_stk, cap_list,
+                               (long long*)g.vc.p, (double*)g.rc.p, (int*)g.err.p);
+    }
     GCK(cudaGetLastError());
     GCK(cudaDeviceSynchronize());
     GCK(cudaMemcpy(vc, g.vc.p, nl * sizeof(long long), cudaMemcpyDeviceToHost));
@@ -214,9 +284,10 @@ int eval(const CCfg& C, const CRoot& R, int cap_np, int cap_stk, int cap_list,
             return 1;
         }
     }
-    g.calls++; g.leaves += nleaves;
-    g.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (warp) { g.wcalls++; g.wleaves += nleaves; g.wms += dms; }
+    else      { g.calls++;  g.leaves += nleaves;  g.ms += dms; }
     return 0;
 }
 
-}  // namespace plpgpu
+}  // namespace
