@@ -21,6 +21,20 @@
 //
 // Build (macOS/Linux): g++ -O3 -std=c++17 plp_stack_val.cpp -o plp_stack_val
 #include "../gpu/plp_common.hpp"
+#include "plp_rollout_core.h"
+
+// V2 Part 2 GPU API (global namespace; implemented in plp_rollout_gpu.cu).
+#ifdef PLP_GPU
+namespace plpgpu {   // implemented in plp_rollout_gpu.cu
+int init(char* msg, size_t msglen);
+int set_list(const void* ident, const plpcore::CList& h, unsigned npairs, unsigned nbox,
+             char* msg, size_t msglen);
+int eval(const plpcore::CCfg& C, const plpcore::CRoot& R, int cap_np, int cap_stk, int cap_list,
+         const uint64_t* keys, const unsigned* off, const int* nops, int nleaves,
+         const plpcore::COp* ops, unsigned nops_total, long long* vc, double* rc,
+         char* msg, size_t msglen);
+}
+#endif
 
 #include <array>
 #include <cassert>
@@ -536,27 +550,11 @@ uint64_t g_rcl_nonce = 0;
 // and can be evaluated in parallel. With --v2 off nothing below is used and
 // the frozen path is byte-identical.
 // ---------------------------------------------------------------------------
-#ifndef PLP_HD
-#define PLP_HD
-#endif
-PLP_HD inline uint64_t sm_fin(uint64_t z) {
-    z ^= z >> 30; z *= 0xBF58476D1CE4E5B9ULL;
-    z ^= z >> 27; z *= 0x94D049BB133111EBULL;
-    z ^= z >> 31; return z;
-}
-PLP_HD inline uint64_t mix64(uint64_t a, uint64_t b) {
-    return sm_fin(a * 0x9E3779B97F4A7C15ULL + sm_fin(b + 0xD1B54A32D192ED03ULL));
-}
-template <class T>
-PLP_HD inline void v2_shuffle(T* a, size_t n, uint64_t seed) {
-    uint64_t st = seed;
-    for (size_t i = n; i > 1; i--) {
-        st += 0x9E3779B97F4A7C15ULL;
-        const uint64_t r = sm_fin(st);
-        const size_t j = (size_t)(r % (uint64_t)i);
-        T t = a[i - 1]; a[i - 1] = a[j]; a[j] = t;
-    }
-}
+// RNG primitives: single definition shared with the GPU build
+// (plp_rollout_core.h; code identical to the C-2 card).
+using plpcore::sm_fin;
+using plpcore::mix64;
+using plpcore::v2_shuffle;
 const uint64_t TAG_OUTER = 0x4F55544552ULL, TAG_LNS = 0x4C4E53ULL,
                TAG_TSA = 0x545341ULL, TAG_PH = 0x5048ULL, TAG_REP = 0x524550ULL;
 
@@ -869,12 +867,14 @@ int successors(int effort, int dj, int min_ns) { // Eq. (2)
 // V2 batch mode: a leaf is recorded as the op path from the phase root
 // (PLACE = pop rs + update_state with Bll[blk]; BYPASS = pop only), its RCL
 // key and its first_bl; evaluation replays the path on a copy of the root.
+// Ops live in one flat pool (g_ops); a leaf owns [off, off + nops). No fixed
+// path-length cap (Part 2 / item 3).
 struct LeafOp { int kind; int blk; };          // kind 0 = PLACE, 1 = BYPASS
-const int V2_MAX_OPS = 64;
-struct LeafRec { uint64_t key; const Block* first_bl; int nops; LeafOp ops[V2_MAX_OPS]; };
+struct LeafRec { uint64_t key; const Block* first_bl; unsigned off; int nops; };
 struct LeafOut { long long vc; double rc; };
 static std::vector<LeafRec>* g_enum = nullptr;  // non-null: enumerate only
 static std::vector<LeafOp> g_path;
+static std::vector<LeafOp> g_ops;               // flat op pool of the current phase
 
 struct Ctx {
     State stmpbest;
@@ -898,15 +898,11 @@ void extend_solution(State& stmp, int max_add, int no_add, size_t ns,
                      std::vector<const Block*>* cbuf, uint64_t nkey) {
     if (stmp.stk.empty() || bres_empty(stmp) || no_add == max_add) {
         if (g_enum) {   // V2 batch: record the leaf, evaluate later
-            if ((int)g_path.size() > V2_MAX_OPS) {
-                std::fprintf(stderr, "FATAL: v2 leaf path %zu > %d ops\n",
-                             g_path.size(), V2_MAX_OPS);
-                std::exit(4);
-            }
-            g_enum->emplace_back();
-            LeafRec& r = g_enum->back();
-            r.key = nkey; r.first_bl = first_bl; r.nops = (int)g_path.size();
-            for (int k = 0; k < r.nops; k++) r.ops[k] = g_path[(size_t)k];
+            LeafRec r;
+            r.key = nkey; r.first_bl = first_bl;
+            r.off = (unsigned)g_ops.size(); r.nops = (int)g_path.size();
+            g_ops.insert(g_ops.end(), g_path.begin(), g_path.end());
+            g_enum->push_back(r);
             return;
         }
         State sc = stmp;
@@ -981,35 +977,252 @@ void extend_solution(State& stmp, int max_add, int no_add, size_t ns,
 // comparisons; stmpbest is the leaf's PREFIX state, not the completed one).
 static void v2_replay(State& s, const LeafRec& r, const std::vector<Block>& Bll) {
     for (int k = 0; k < r.nops; k++) {
-        if (r.ops[k].kind == 0) {
+        const LeafOp& op = g_ops[(size_t)r.off + (size_t)k];
+        if (op.kind == 0) {
             RS rs = s.stk.back();
             s.stk.pop_back();
-            update_state(s, rs, Bll[(size_t)r.ops[k].blk]);
+            update_state(s, rs, Bll[(size_t)op.blk]);
         } else {
             s.stk.pop_back();
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// V2 Part 2: shared rollout core (plp_rollout_core.h) on the host, and the
+// GPU path. The core receives flat copies of the stage list; layouts of the
+// mirrored PODs are asserted identical to the engine types.
+// ---------------------------------------------------------------------------
+static_assert(sizeof(plpcore::CBox) == sizeof(BoxInBlock) &&
+              offsetof(BoxInBlock, ti) == offsetof(plpcore::CBox, ti) &&
+              offsetof(BoxInBlock, x) == offsetof(plpcore::CBox, x) &&
+              offsetof(BoxInBlock, h) == offsetof(plpcore::CBox, h), "CBox layout");
+static_assert(sizeof(plpcore::CRS) == sizeof(RS) &&
+              offsetof(RS, x) == offsetof(plpcore::CRS, x) &&
+              offsetof(RS, mz) == offsetof(plpcore::CRS, mz), "CRS layout");
+static_assert(sizeof(plpcore::CFast) == sizeof(plp::FastBox) &&
+              offsetof(plp::FastBox, x) == offsetof(plpcore::CFast, x) &&
+              offsetof(plp::FastBox, z2) == offsetof(plpcore::CFast, z2), "CFast layout");
+static_assert(sizeof(plpcore::CPlaced) == sizeof(plp::PlacedBox) &&
+              offsetof(plp::PlacedBox, x) == offsetof(plpcore::CPlaced, x) &&
+              offsetof(plp::PlacedBox, h) == offsetof(plpcore::CPlaced, h) &&
+              offsetof(plp::PlacedBox, item_type) == offsetof(plpcore::CPlaced, item_type),
+              "CPlaced layout");
+static_assert(sizeof(plpcore::COp) == sizeof(LeafOp) &&
+              offsetof(LeafOp, kind) == offsetof(plpcore::COp, kind) &&
+              offsetof(LeafOp, blk) == offsetof(plpcore::COp, blk), "COp layout");
+
+struct CoreListHost {
+    const Block* base = nullptr; size_t n = 0;
+    std::vector<int> mx, my, mz, x2, y2, ct, cc, smx, smy, smz;
+    std::vector<long long> vol;
+    std::vector<unsigned> co, bo;
+    std::vector<plpcore::CBox> box;
+    std::vector<double> spr;
+    plpcore::CList view;
+};
+static CoreListHost& core_list(const std::vector<Block>& Bll, const ScoreCfg& cfg) {
+    static CoreListHost slot[2];
+    static int victim = 0;
+    for (auto& x : slot)
+        if (x.base == Bll.data() && x.n == Bll.size()) return x;
+    CoreListHost& H = slot[victim];
+    victim ^= 1;
+    const size_t n = Bll.size();
+    H.base = Bll.data(); H.n = n;
+    H.mx.resize(n); H.my.resize(n); H.mz.resize(n); H.x2.resize(n); H.y2.resize(n);
+    H.vol.resize(n); H.spr.resize(n);
+    H.co.assign(n + 1, 0); H.bo.assign(n + 1, 0);
+    H.ct.clear(); H.cc.clear(); H.box.clear();
+    int vol_sorted = 1;
+    for (size_t k = 0; k < n; k++) {
+        const Block& b = Bll[k];
+        H.mx[k] = b.mx; H.my[k] = b.my; H.mz[k] = b.mz; H.x2[k] = b.x2; H.y2[k] = b.y2;
+        H.vol[k] = b.vol;
+        if (k && H.vol[k] > H.vol[k - 1]) vol_sorted = 0;
+        H.spr[k] = score_pr(b, cfg);
+        H.co[k] = (unsigned)H.ct.size();
+        for (size_t t = 0; t < b.cnt.size(); t++)
+            if (b.cnt[t] != 0) { H.ct.push_back((int)t); H.cc.push_back(b.cnt[t]); }
+        H.bo[k] = (unsigned)H.box.size();
+        for (const auto& q : b.boxes) H.box.push_back(plpcore::CBox{q.ti, q.x, q.y, q.z, q.w, q.d, q.h});
+    }
+    H.co[n] = (unsigned)H.ct.size();
+    H.bo[n] = (unsigned)H.box.size();
+    const int BIG = std::numeric_limits<int>::max();
+    H.smx.assign(n + 1, BIG); H.smy.assign(n + 1, BIG); H.smz.assign(n + 1, BIG);
+    for (size_t k = n; k-- > 0;) {
+        H.smx[k] = std::min(H.smx[k + 1], Bll[k].mx);
+        H.smy[k] = std::min(H.smy[k + 1], Bll[k].my);
+        H.smz[k] = std::min(H.smz[k + 1], Bll[k].mz);
+    }
+    plpcore::CList& V = H.view;
+    V.n = (int)n; V.vol_sorted = vol_sorted;
+    V.mx = H.mx.data(); V.my = H.my.data(); V.mz = H.mz.data();
+    V.x2 = H.x2.data(); V.y2 = H.y2.data(); V.vol = H.vol.data();
+    V.co = H.co.data(); V.ct = H.ct.data(); V.cc = H.cc.data();
+    V.bo = H.bo.data(); V.box = H.box.data(); V.spr = H.spr.data();
+    V.smx = H.smx.data(); V.smy = H.smy.data(); V.smz = H.smz.data();
+    return H;
+}
+static plpcore::CCfg core_cfg(const ScoreCfg& cfg, size_t ntypes) {
+    plpcore::CCfg C;
+    C.L = cfg.L; C.W = cfg.W; C.ntypes = (int)ntypes;
+    C.score_mode = cfg.mode; C.w1 = cfg.w1; C.w2 = cfg.w2;
+    C.rcl_seed = cfg.rcl_seed; C.rcl_theta = cfg.rcl_theta;
+    return C;
+}
+static plpcore::CRoot core_root(const State& s) {
+    plpcore::CRoot R;
+    R.placed = reinterpret_cast<const plpcore::CPlaced*>(s.placed.data());
+    R.fast = reinterpret_cast<const plpcore::CFast*>(s.fast.data());
+    R.np = (int)s.placed.size();
+    R.stk = reinterpret_cast<const plpcore::CRS*>(s.stk.data());
+    R.nstk = (int)s.stk.size();
+    R.bres = s.bres.data();
+    R.v = s.v;
+    return R;
+}
+// Capacity bounds: every placement consumes >= 1 box of remaining stock and
+// changes the stack by at most +2 (pop 1, push <= 3).
+static void core_caps(const State& s, size_t nblocks, int& cap_np, int& cap_stk, int& cap_list) {
+    long long rem = 0;
+    for (int c : s.bres) if (c > 0) rem += c;
+    cap_np = (int)(s.placed.size() + rem);
+    cap_stk = (int)(s.stk.size() + 3 * rem + 8);
+    cap_list = (int)(nblocks + 80);
+}
+static const char* core_err_name(int e) {
+    switch (e) {
+        case plpcore::CERR_PLACED: return "placed capacity";
+        case plpcore::CERR_STK: return "stack capacity";
+        case plpcore::CERR_LIST: return "candidate list capacity";
+        case plpcore::CERR_OP: return "op replay on empty stack";
+        default: return "unknown";
+    }
+}
+static unsigned long long g_v2chk_leaves = 0;   // leaves compared in *-check modes
+
+// (GPU API declared at global scope next to the includes)
 static void v2_run_phase(State& stmp, int dj, size_t ns, const std::vector<Block>& Bll,
                          Ctx& ctx, const Block* part_first, const ScoreCfg* cfg,
                          std::vector<const Block*>* cbuf, uint64_t key) {
     static std::vector<LeafRec> leaves;
-    static std::vector<LeafOut> outs;
+    static std::vector<LeafOut> outs, outs2;
     leaves.clear();
     g_path.clear();
+    g_ops.clear();
     g_enum = &leaves;
     extend_solution(stmp, dj, 0, ns, Bll, ctx, part_first, cfg, cbuf, key);
     g_enum = nullptr;
     outs.assign(leaves.size(), LeafOut{0, -1.0});
-    auto eval_one = [&](size_t li) {
+    // CPU reference evaluation (engine functions)
+    auto eval_one = [&](size_t li, std::vector<LeafOut>& dst) {
         State sc = stmp;
         v2_replay(sc, leaves[li], Bll);
         complete_solution(sc, Bll, cfg, leaves[li].key);
-        outs[li].vc = sc.v;
-        outs[li].rc = score_on(cfg) ? score_reward(sc.placed, *cfg) : -1.0;
+        dst[li].vc = sc.v;
+        dst[li].rc = score_on(cfg) ? score_reward(sc.placed, *cfg) : -1.0;
     };
-    if (cfg->v2_eval == 2) { for (size_t li = leaves.size(); li-- > 0;) eval_one(li); }
-    else                   { for (size_t li = 0; li < leaves.size(); li++) eval_one(li); }
+    // Shared rollout core on the host (exact code that runs on the GPU)
+    auto eval_core = [&](std::vector<LeafOut>& dst) {
+        CoreListHost& H = core_list(Bll, *cfg);
+        const plpcore::CCfg C = core_cfg(*cfg, stmp.bres.size());
+        const plpcore::CRoot R = core_root(stmp);
+        int cap_np, cap_stk, cap_list;
+        core_caps(stmp, Bll.size(), cap_np, cap_stk, cap_list);
+        static std::vector<plpcore::CPlaced> sp;
+        static std::vector<plpcore::CFast> sf;
+        static std::vector<plpcore::CRS> ss;
+        static std::vector<int> sb, so, sq;
+        sp.resize((size_t)cap_np); sf.resize((size_t)cap_np); ss.resize((size_t)cap_stk);
+        sb.resize(stmp.bres.size() + 1); so.resize((size_t)cap_list); sq.resize((size_t)cap_list);
+        plpcore::CState S;
+        S.placed = sp.data(); S.fast = sf.data(); S.np = 0; S.cap_np = cap_np;
+        S.stk = ss.data(); S.nstk = 0; S.cap_stk = cap_stk;
+        S.bres = sb.data(); S.v = 0;
+        S.out = so.data(); S.pool = sq.data(); S.cap_list = cap_list;
+        const plpcore::COp* OPS = reinterpret_cast<const plpcore::COp*>(g_ops.data());
+        for (size_t li = 0; li < leaves.size(); li++) {
+            long long vc = 0; double rc = -1.0;
+            const int e = plpcore::core_eval_leaf(H.view, C, R, OPS + leaves[li].off,
+                                                   leaves[li].nops, leaves[li].key, S, &vc, &rc);
+            if (e) {
+                std::fprintf(stderr, "FATAL: v2 core rollout error %d (%s) at leaf %zu\n",
+                             e, core_err_name(e), li);
+                std::exit(5);
+            }
+            dst[li].vc = vc; dst[li].rc = rc;
+        }
+    };
+#ifdef PLP_GPU
+    auto eval_gpu = [&](std::vector<LeafOut>& dst) {
+        CoreListHost& H = core_list(Bll, *cfg);
+        char msg[512] = {0};
+        if (plpgpu::set_list(H.base, H.view, (unsigned)H.ct.size(), (unsigned)H.box.size(),
+                             msg, sizeof msg)) {
+            std::fprintf(stderr, "FATAL: v2 gpu set_list: %s\n", msg);
+            std::exit(5);
+        }
+        const plpcore::CCfg C = core_cfg(*cfg, stmp.bres.size());
+        const plpcore::CRoot R = core_root(stmp);
+        int cap_np, cap_stk, cap_list;
+        core_caps(stmp, Bll.size(), cap_np, cap_stk, cap_list);
+        static std::vector<uint64_t> keys;
+        static std::vector<unsigned> offs;
+        static std::vector<int> nops;
+        static std::vector<long long> vcs;
+        static std::vector<double> rcs;
+        const size_t nl = leaves.size();
+        keys.resize(nl); offs.resize(nl); nops.resize(nl); vcs.resize(nl); rcs.resize(nl);
+        for (size_t li = 0; li < nl; li++) {
+            keys[li] = leaves[li].key; offs[li] = leaves[li].off; nops[li] = leaves[li].nops;
+        }
+        if (plpgpu::eval(C, R, cap_np, cap_stk, cap_list, keys.data(), offs.data(), nops.data(),
+                         (int)nl, reinterpret_cast<const plpcore::COp*>(g_ops.data()),
+                         (unsigned)g_ops.size(), vcs.data(), rcs.data(), msg, sizeof msg)) {
+            std::fprintf(stderr, "FATAL: v2 gpu eval: %s\n", msg);
+            std::exit(5);
+        }
+        for (size_t li = 0; li < nl; li++) { dst[li].vc = vcs[li]; dst[li].rc = rcs[li]; }
+    };
+#endif
+    // Bitwise comparison (vc exact, rc all 64 bits); any difference is fatal.
+    auto check = [&](const std::vector<LeafOut>& ref, const std::vector<LeafOut>& got,
+                     const char* what) {
+        for (size_t li = 0; li < leaves.size(); li++) {
+            if (ref[li].vc != got[li].vc ||
+                std::memcmp(&ref[li].rc, &got[li].rc, sizeof(double)) != 0) {
+                std::fprintf(stderr,
+                    "FATAL: v2 %s mismatch at leaf %zu/%zu key=%016llx nops=%d "
+                    "cpu(vc=%lld rc=%.17g) %s(vc=%lld rc=%.17g)\n",
+                    what, li, leaves.size(), (unsigned long long)leaves[li].key,
+                    leaves[li].nops, ref[li].vc, ref[li].rc, what, got[li].vc, got[li].rc);
+                std::exit(5);
+            }
+        }
+        g_v2chk_leaves += leaves.size();
+    };
+    switch (cfg->v2_eval) {
+        case 2: for (size_t li = leaves.size(); li-- > 0;) eval_one(li, outs); break;
+        case 3: eval_core(outs); break;
+        case 4:
+            for (size_t li = 0; li < leaves.size(); li++) eval_one(li, outs);
+            outs2.assign(leaves.size(), LeafOut{0, -1.0});
+            eval_core(outs2);
+            check(outs, outs2, "core");
+            break;
+#ifdef PLP_GPU
+        case 5: eval_gpu(outs); break;
+        case 6:
+            for (size_t li = 0; li < leaves.size(); li++) eval_one(li, outs);
+            outs2.assign(leaves.size(), LeafOut{0, -1.0});
+            eval_gpu(outs2);
+            check(outs, outs2, "gpu");
+            break;
+#endif
+        default: for (size_t li = 0; li < leaves.size(); li++) eval_one(li, outs); break;
+    }
     long long best_li = -1;
     for (size_t li = 0; li < leaves.size(); li++) {
         const long long vc = outs[li].vc;
@@ -1798,7 +2011,20 @@ int main(int argc, char** argv) {
             if (m == "inline") v2_eval_arg = 0;
             else if (m == "batch") v2_eval_arg = 1;
             else if (m == "batch-reverse") v2_eval_arg = 2;
-            else { std::fprintf(stderr, "error: --v2-eval inline|batch|batch-reverse\n"); return 3; }
+            else if (m == "core") v2_eval_arg = 3;
+            else if (m == "core-check") v2_eval_arg = 4;
+            else if (m == "gpu") v2_eval_arg = 5;
+            else if (m == "gpu-check") v2_eval_arg = 6;
+            else {
+                std::fprintf(stderr, "error: --v2-eval inline|batch|batch-reverse|core|core-check|gpu|gpu-check\n");
+                return 3;
+            }
+#ifndef PLP_GPU
+            if (v2_eval_arg >= 5) {
+                std::fprintf(stderr, "error: --v2-eval %s needs the GPU build (-DPLP_GPU)\n", m.c_str());
+                return 3;
+            }
+#endif
         }
         else if (a == "--iters1") iters1_arg = std::stoll(val("--iters1"));
         else if (a == "--iters2") iters2_arg = std::stoll(val("--iters2"));
@@ -1832,6 +2058,20 @@ int main(int argc, char** argv) {
     }
     cfg.v2 = v2_arg;
     cfg.v2_eval = v2_eval_arg;
+    if (v2_eval_arg >= 3 && val_eval_arg != 0) {
+        std::fprintf(stderr, "error: --v2-eval core/gpu modes require --val-eval 0\n");
+        return 3;
+    }
+#ifdef PLP_GPU
+    if (v2_eval_arg >= 5) {
+        char msg[512] = {0};
+        if (plpgpu::init(msg, sizeof msg)) {
+            std::fprintf(stderr, "FATAL: v2 gpu init: %s\n", msg);
+            return 4;
+        }
+        std::fprintf(stderr, "[v2gpu] %s\n", msg);
+    }
+#endif
     if (iters1_arg < 0 || iters2_arg < 0) {
         std::fprintf(stderr, "error: --iters1/--iters2 expect >= 0\n");
         return 3;
@@ -1945,6 +2185,9 @@ int main(int argc, char** argv) {
                          " t=%.1fs bl1=%zu bl2=%zu scoring=%s\n",
                  inst_path.c_str(), r.n_boxes, fill, r.m1, r.m2,
                  (long long)r.n_passes, el, simple.size(), gp.size(), scoring.c_str());
+    if (cfg.v2_eval == 4 || cfg.v2_eval == 6)
+        std::fprintf(stderr, "[v2check] mode=%s leaves_compared=%llu mismatches=0\n",
+                     cfg.v2_eval == 4 ? "core" : "gpu", stack::g_v2chk_leaves);
     std::fprintf(stderr, "[v2] %s v2=%d v2_eval=%d it1=%lld it2=%lld iters1=%lld iters2=%lld lns_nocap=%d\n",
                  inst_path.c_str(), cfg.v2, cfg.v2_eval, (long long)it1, (long long)it2,
                  iters1_arg, iters2_arg, (int)lns_nocap);
