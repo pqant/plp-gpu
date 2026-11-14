@@ -46,7 +46,7 @@ FILL_PEERS = ("HBal", "HBR", "GAGB", "HE", "HB_BGM2003", "GRASP_MO")
 M1_PEER_KEYS = ("HBal", "HBR", "HB_BGM2003", "GRASP_MO")
 OFFLINE_M1 = 1.20          # buffer above the 1.14 WIN gate during selection
 WIN_M1 = 1.14              # final gate for the WIN claim
-CLASSES = ("BR5", "BR6", "BR7")
+CLASSES = ("BR4", "BR5", "BR6", "BR7")
 CELL = os.environ.get("MOO_ARCHIVE_CELL", "f1.3-a500")
 # MOO_ARCHIVE_CELLS (comma-separated) merges several seed cells into one
 # candidate pool per instance (seed-union arms, e.g. lnst1s1..4). When unset,
