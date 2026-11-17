@@ -1,0 +1,7 @@
+*.pyc
+__pycache__/
+gpu/plp_gpu
+gpu/plp_gpu_cuda
+stack/plp_stack
+lab/**/results*/
+lab/**/*.log
