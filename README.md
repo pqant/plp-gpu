@@ -1,11 +1,12 @@
-# A GPU-Accelerated Stack Engine for the 3D Pallet Loading Problem
+# GPU Selection-Side Decoder and CPU Stack Engine for the 3D Container Loading Problem
 
 Companion code for the paper.
 
 ## What is here
 
 This repository contains the solver engine and the reproduction material behind
-the paper's main-table results for the 3D pallet loading problem (3D-PLP):
+the paper's main-table results for the 3D container loading problem
+(Bischoff-Ratcliff classes):
 
 - A CPU stack/block engine (`stack/`) that builds packings block by block and
   selects placements by a multi-objective archive-and-select procedure under
@@ -72,10 +73,12 @@ python3 parity/compare_parity.py # bit-parity vs checked-in CPython/g++/nvcc ref
 
 ## Reproducing the paper numbers
 
-The main-table rows are produced by the stack engine over the registered cell
-grid (`f1.3-a500-n100v2/v3 x seeds 1-12`, BR1-BR7 classes) with the frozen
-configuration recorded in `stack/`. The frozen champion header
-`stack/plp_common_champion.hpp` pins the engine at paper-run time.
+The paper main-table row (the BR1 stack headline) is produced by the stack
+engine with the frozen configuration recorded in `stack/`. The seven-class
+decoder wave rows (BR1-BR7 class-mean fills) are produced by the GPU decoder
+under the v2 rollout configuration with an eight-seed archive union per
+instance. The frozen champion header `stack/plp_common_champion.hpp` pins the
+engine at paper-run time.
 
 ## License
 
