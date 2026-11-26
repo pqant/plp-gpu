@@ -1,1 +1,1 @@
-"""plp - 3D pallet loading (3D-PLP) solver package."""
+"""plp - 3D container loading (Bischoff-Ratcliff classes) solver package."""
